@@ -15,12 +15,14 @@ Verification: 8 focused tests passed. Ruff lint and format checks and the packag
 
 Dependencies — 1. Scope — medium. Files — migration and rollback under db/, repository/embeddings.py, and integration tests.
 
-- [ ] Persist product-scoped revisions, unique INT64 document IDs, current mappings, and lease and retry state. Index due work and document lookups. Keep vector payloads in Zilliz.
-- [ ] Verify forward and rollback migrations in a disposable test database. Two products with the same fingerprint have distinct IDs. A new revision has a different ID and makes only that product's previous mapping noncurrent.
+- [x] Persist product-scoped revisions, unique INT64 document IDs, current mappings, and lease and retry state. Index due work and document lookups. Keep vector payloads in Zilliz.
+- [x] Verify forward and rollback migrations in a disposable test database. Two products with the same fingerprint have distinct IDs. A new revision has a different ID and makes only that product's previous mapping noncurrent.
 
 ### Checkpoint A
 
-- [ ] Run text and migration tests. Confirm the product API row shape is preserved and a current document ID resolves to exactly one chain product.
+- [x] Run text and migration tests. Confirm the product API row shape is preserved and a current document ID resolves to exactly one chain product.
+
+Verification: 23 text, migration, and work-state tests passed on disposable PostgreSQL 18. The ready lookup resolves one product per ID, and migration 007 preserves the product row shape.
 
 ## 3. Register work during chain publication
 
