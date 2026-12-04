@@ -6,8 +6,10 @@ Paths below are relative to the scraper repository. Python modules listed by sho
 
 Dependencies — none. Scope — small. Files — embeddings/text.py and tests/unit/test_embedding_text.py.
 
-- [ ] Implement the five-field text contract and reproducible configuration fingerprint from plan.md.
-- [ ] Verify Hebrew, whitespace, repeated descriptions, missing names, leading zeros, and decimal quantities. Verify that changes to price preserve the fingerprint and changes to the formatted text or embedding contract update it.
+- [x] Implement the five-field text contract and reproducible configuration fingerprint from plan.md.
+- [x] Verify Hebrew, whitespace, repeated descriptions, missing names, leading zeros, and decimal quantities. Verify that changes to price preserve the fingerprint and changes to the formatted text or embedding contract update it.
+
+Verification: 8 focused tests passed. Ruff lint and format checks and the package build passed. The two manual refresh unit failures reproduce on the pre-embedding baseline.
 
 ## 2. Add PostgreSQL work state and document IDs
 
