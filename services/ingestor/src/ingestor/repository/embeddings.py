@@ -1,11 +1,15 @@
 """Reconcile product-scoped embedding revisions inside a catalog transaction."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import timedelta
+from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
 
 from ..embeddings.text import fingerprint
+from .admission import _require_idle, _timeouts
 
 
 def reconcile(
@@ -69,3 +73,69 @@ def retire_removed(connection: psycopg.Connection, chain_id: str) -> None:
         """,
         (chain_id,),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedEmbedding:
+    document_id: int
+    passage: str = field(repr=False)
+    fingerprint: str
+    attempts: int
+    token: UUID = field(repr=False)
+
+
+def claim_due(
+    connection: psycopg.Connection, limit: int, *, lease_seconds: int = 120
+) -> tuple[ClaimedEmbedding, ...]:
+    """Claim current, due work and commit before returning passages."""
+    _require_idle(connection)
+    token = uuid4()
+    with connection.transaction():
+        _timeouts(connection)
+        rows = connection.execute(
+            """
+            WITH due AS (
+                SELECT document_id
+                FROM public.product_embedding_revisions
+                WHERE is_current AND status = 'pending'
+                  AND next_attempt_at <= statement_timestamp()
+                  AND (lease_expires_at IS NULL OR lease_expires_at <= statement_timestamp())
+                ORDER BY next_attempt_at, document_id
+                LIMIT %s FOR UPDATE SKIP LOCKED
+            )
+            UPDATE public.product_embedding_revisions AS revision
+            SET lease_token = %s, lease_expires_at = statement_timestamp() + %s,
+                attempts = attempts + 1
+            FROM due
+            WHERE revision.document_id = due.document_id
+            RETURNING revision.document_id, passage, fingerprint, attempts, lease_token
+            """,
+            (limit, token, timedelta(seconds=lease_seconds)),
+        ).fetchall()
+    return tuple(ClaimedEmbedding(*row) for row in rows)
+
+
+def finish_claim(
+    connection: psycopg.Connection,
+    job: ClaimedEmbedding,
+    *,
+    status: str,
+    delay_seconds: float = 0,
+) -> bool:
+    """Only a current revision with a live matching lease can change its outcome."""
+    _require_idle(connection)
+    with connection.transaction():
+        _timeouts(connection)
+        return (
+            connection.execute(
+                """
+            UPDATE public.product_embedding_revisions
+            SET status = %s, next_attempt_at = statement_timestamp() + %s,
+                lease_token = NULL, lease_expires_at = NULL
+            WHERE document_id = %s AND is_current AND status = 'pending'
+              AND lease_token = %s AND lease_expires_at > clock_timestamp()
+            """,
+                (status, timedelta(seconds=delay_seconds), job.document_id, job.token),
+            ).rowcount
+            == 1
+        )

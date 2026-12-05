@@ -78,6 +78,7 @@ def run_worker(
     cancelled: Event | None = None,
     rng: Random | None = None,
     clock: Callable[[], float] = monotonic,
+    after_publication: Callable[[], int] | None = None,
 ) -> int:
     """Return 0 success/duplicate, 1 failed/partial, 2 invalid timing, 130 cancelled.
 
@@ -97,6 +98,7 @@ def run_worker(
     started, owner = clock(), None
     chain_failures = ()
     chain_successes = ()
+    published_any = False
     if not (
         0 < settings.heartbeat_seconds < settings.run_lease_seconds <= 300
         and 0 < settings.run_timeout_minutes <= 45
@@ -203,6 +205,7 @@ def run_worker(
                             failure_code=failure,
                             lease_seconds=settings.run_lease_seconds,
                         )
+                        published_any = published_any or published
                         chain_logger.info(
                             "chain.finished",
                             "Chain refresh completed",
@@ -273,3 +276,12 @@ def run_worker(
                     "run.teardown_failed", "Expiry reconciliation is required", error=cleanup_error
                 )
         return 130 if is_cancelled else 1
+
+    finally:
+        if published_any and after_publication is not None and not cancelled.is_set():
+            try:
+                after_publication()
+            except (Exception, KeyboardInterrupt) as error:
+                logger.error(
+                    "embeddings.drain_failed", "Post-refresh embedding drain stopped", error=error
+                )

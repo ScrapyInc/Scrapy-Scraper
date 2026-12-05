@@ -1,0 +1,172 @@
+"""Drain committed product revisions with bounded calls and fenced outcomes."""
+
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from random import uniform
+from time import monotonic
+
+import httpx
+import psycopg
+
+from ..config import ConfigurationError, load_embedding_service_settings
+from ..logging.types import Logger
+from ..repository.embeddings import ClaimedEmbedding, claim_due, finish_claim
+from .client import NvidiaEmbedder, Vectors
+from .remote import RemoteError
+from .text import fingerprint
+from .vector_store import ZillizVectorStore
+
+DEFAULT_DRAIN_LIMIT = 128
+
+
+@dataclass(slots=True)
+class DrainResult:
+    claimed: int = 0
+    ready: int = 0
+    retry: int = 0
+    failed: int = 0
+    stale: int = 0
+    stopped_for: str | None = None
+
+
+class _DrainBudgetReached(Exception):
+    pass
+
+
+def _embed(
+    embedder: NvidiaEmbedder, jobs: Sequence[ClaimedEmbedding], check_budget: Callable[[], None]
+) -> Iterator[tuple[ClaimedEmbedding, Vectors | None]]:
+    check_budget()
+    try:
+        vectors = embedder.embed_batch([job.passage for job in jobs])
+    except RemoteError as error:
+        if error.kind != "input":
+            raise
+        if len(jobs) == 1:
+            yield jobs[0], None
+            return
+        middle = len(jobs) // 2
+        yield from _embed(embedder, jobs[:middle], check_budget)
+        yield from _embed(embedder, jobs[middle:], check_budget)
+    else:
+        yield from zip(jobs, vectors, strict=True)
+
+
+def _retry_delay(job: ClaimedEmbedding, error: RemoteError) -> float:
+    delay = min(900, 5 * 2 ** min(job.attempts - 1, 8))
+    # Bound conversion of an untrusted header while honoring normal Retry-After values.
+    return max(uniform(delay / 2, delay), min(error.retry_after, 3_155_760_000))
+
+
+def drain(
+    connection: psycopg.Connection,
+    embedder: NvidiaEmbedder,
+    vector_store: ZillizVectorStore,
+    *,
+    batch_size: int,
+    limit: int = DEFAULT_DRAIN_LIMIT,
+    time_budget: float = 60,
+    cancelled: Callable[[], bool] | None = None,
+) -> DrainResult:
+    result = DrainResult()
+    deadline = monotonic() + time_budget
+    validated = False
+
+    def check_budget() -> None:
+        if monotonic() >= deadline or (cancelled is not None and cancelled()):
+            raise _DrainBudgetReached
+
+    def finish(job: ClaimedEmbedding, status: str, delay: float = 0) -> None:
+        if not finish_claim(connection, job, status=status, delay_seconds=delay):
+            result.stale += 1
+        elif status == "ready":
+            result.ready += 1
+        elif status == "failed":
+            result.failed += 1
+        else:
+            result.retry += 1
+
+    while result.claimed < limit:
+        outstanding: dict[int, ClaimedEmbedding] = {}
+        try:
+            check_budget()
+            jobs = claim_due(connection, min(batch_size, limit - result.claimed))
+            if not jobs:
+                break
+            outstanding = {job.document_id: job for job in jobs}
+            result.claimed += len(jobs)
+            if any(job.fingerprint != fingerprint(job.passage) for job in jobs):
+                raise RemoteError("EMBEDDING_CONTRACT_CHANGED", kind="pause")
+            if not validated:
+                vector_store.validate_schema()
+                validated = True
+            for job, vectors in _embed(embedder, jobs, check_budget):
+                check_budget()
+                if vectors is None:
+                    finish(job, "failed")
+                else:
+                    vector_store.upsert(job.document_id, vectors)
+                    finish(job, "ready")
+                del outstanding[job.document_id]
+        except _DrainBudgetReached:
+            for job in outstanding.values():
+                finish(job, "pending")
+            break
+        except RemoteError as error:
+            for job in outstanding.values():
+                finish(job, "pending", _retry_delay(job, error))
+            result.stopped_for = str(error)
+            break
+
+    return result
+
+
+def run_embedding_drain(
+    connect: Callable[[], psycopg.Connection],
+    env: Mapping[str, str],
+    batch_size: int,
+    logger: Logger,
+    *,
+    limit: int = DEFAULT_DRAIN_LIMIT,
+    cancelled: Callable[[], bool] | None = None,
+) -> int:
+    try:
+        settings = load_embedding_service_settings(env)
+    except ConfigurationError as error:
+        logger.error("embeddings.configuration_invalid", str(error))
+        return 2
+    try:
+        with connect() as connection, httpx.Client(timeout=10, trust_env=False) as http:
+            result = drain(
+                connection,
+                NvidiaEmbedder(http, settings.nvidia_api_key, batch_size),
+                ZillizVectorStore(
+                    http, settings.zilliz_uri, settings.zilliz_token, settings.zilliz_collection
+                ),
+                batch_size=batch_size,
+                limit=limit,
+                cancelled=cancelled,
+            )
+    except KeyboardInterrupt:
+        logger.warn("embeddings.drain_cancelled", "Embedding drain cancelled")
+        return 130
+    except Exception as error:
+        logger.error("embeddings.drain_failed", "Embedding drain stopped", error=error)
+        return 1
+
+    log = logger.info
+    if result.stopped_for or result.failed or result.retry:
+        log = logger.warn
+    log(
+        "embeddings.drain_finished",
+        "Embedding drain completed",
+        claimed_count=result.claimed,
+        ready_count=result.ready,
+        retry_count=result.retry,
+        failed_count=result.failed,
+        stale_count=result.stale,
+        error_code=result.stopped_for,
+    )
+    if cancelled is not None and cancelled():
+        return 130
+    return int(bool(result.stopped_for or result.failed))
