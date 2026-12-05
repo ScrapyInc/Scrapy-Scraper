@@ -67,6 +67,7 @@ def drain(
     limit: int = DEFAULT_DRAIN_LIMIT,
     time_budget: float = 60,
     cancelled: Callable[[], bool] | None = None,
+    document_ids: Sequence[int] | None = None,
 ) -> DrainResult:
     result = DrainResult()
     deadline = monotonic() + time_budget
@@ -90,7 +91,9 @@ def drain(
         outstanding: dict[int, ClaimedEmbedding] = {}
         try:
             check_budget()
-            jobs = claim_due(connection, min(batch_size, limit - result.claimed))
+            jobs = claim_due(
+                connection, min(batch_size, limit - result.claimed), document_ids=document_ids
+            )
             if not jobs:
                 break
             outstanding = {job.document_id: job for job in jobs}

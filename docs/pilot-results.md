@@ -63,10 +63,11 @@ using COSINE similarity. Collection statistics reported zero rows at the
 time of the check. Confirm exclusive use of the scraper ID range before any
 writer is enabled.
 
-A read-only PostgreSQL check found migrations 007 and 008 pending. The local
-scraper environment check found the three Zilliz settings configured and
-NVIDIA_NIM_KEY missing. At repository scope, the GitHub Actions credential
-and variable settings for embeddings were absent.
+On 2026-12-05, production migrations 006, 007, and 008 were applied and the
+ledger verified versions 001 through 008. The operator confirmed that the
+scraper has exclusive use of Zilliz IDs from 2^52 through 2^53−1. The
+repository's Actions settings include NVIDIA_NIM_KEY and all three Zilliz
+settings.
 
 A bounded read-only catalog count on 2026-12-05 found 125,257 eligible rows
 out of 125,257 current products. The two float32 vectors would total about

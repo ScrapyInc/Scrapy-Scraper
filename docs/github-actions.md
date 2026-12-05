@@ -150,8 +150,9 @@ publication. Configure the embedding settings in the
 variable EMBEDDING_DRAIN_AFTER_REFRESH to 1 after the collection and ID range are
 verified. Store NVIDIA_NIM_KEY, ZILLIZ_URI, and ZILLIZ_TOKEN as Actions secrets.
 Set ZILLIZ_COLLECTION and any EMBEDDING_BATCH_SIZE override as repository
-variables. A failed drain is reported in embedding events and the catalog
-refresh keeps its own outcome.
+variables or secrets. If both are set, the variable takes precedence. A failed
+drain is reported in embedding events and the catalog refresh keeps its own
+outcome.
 
 Dispatch the workflow in embeddings-drain mode to retry due work, or run
 python -m ingestor.cli embeddings-drain locally with the same environment.

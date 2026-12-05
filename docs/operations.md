@@ -150,10 +150,13 @@ vector2048 and vector768 with their named dimensions, and AUTOINDEX/COSINE
 on both. Confirm the scraper's ID range is reserved. Capture the ready
 mapping count, existing Zilliz storage, and row count at baseline.
 
-Limit the pilot queue to at most 1,000 eligible product revisions. Include two
-distinct chain/product keys with the same formatted passage. Pause other
-drainers during the measurement. Use the drain's limit as a second cap. If the
-time budget interrupts the pilot, resume only for the remaining pilot work.
+Pause other drainers during the measurement. Dispatch the refresh workflow in
+`embeddings-pilot` mode on the embedding branch with an empty revision queue.
+It selects eligible products from one page of up to 64 catalog rows containing
+two distinct product keys with the same formatted passage. The hosted drain
+claims only these document IDs. If the time budget interrupts the pilot, resume
+only for the remaining pilot work after confirming the queue contains only
+that cohort. A second pilot dispatch requires an empty revision queue.
 Confirm the two products have different ready IDs and both vectors per
 document, without logging the passages or vectors.
 
@@ -165,3 +168,8 @@ payload is 11,264 bytes per product. Allow additional capacity for indexes,
 metadata, and superseded rows. Record measurements in the
 [pilot evidence](pilot-results.md#embedding-ingestion) before authorizing bulk
 draining.
+
+Use the [Zilliz cluster storage metric](https://docs.zilliz.com/docs/prometheus-monitoring)
+for physical storage if available. Collection stats expose entity count. If
+other collections share the cluster, record whether their writes could affect
+the storage delta.

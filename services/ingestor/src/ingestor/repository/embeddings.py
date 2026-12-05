@@ -1,6 +1,7 @@
 """Reconcile product-scoped embedding revisions inside a catalog transaction."""
 
-from collections.abc import Mapping
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -85,7 +86,11 @@ class ClaimedEmbedding:
 
 
 def claim_due(
-    connection: psycopg.Connection, limit: int, *, lease_seconds: int = 120
+    connection: psycopg.Connection,
+    limit: int,
+    *,
+    lease_seconds: int = 120,
+    document_ids: Sequence[int] | None = None,
 ) -> tuple[ClaimedEmbedding, ...]:
     """Claim current, due work and commit before returning passages."""
     _require_idle(connection)
@@ -98,19 +103,25 @@ def claim_due(
                 SELECT document_id
                 FROM public.product_embedding_revisions
                 WHERE is_current AND status = 'pending'
+                  AND (%(ids)s::bigint[] IS NULL OR document_id = ANY(%(ids)s::bigint[]))
                   AND next_attempt_at <= statement_timestamp()
                   AND (lease_expires_at IS NULL OR lease_expires_at <= statement_timestamp())
                 ORDER BY next_attempt_at, document_id
-                LIMIT %s FOR UPDATE SKIP LOCKED
+                LIMIT %(limit)s FOR UPDATE SKIP LOCKED
             )
             UPDATE public.product_embedding_revisions AS revision
-            SET lease_token = %s, lease_expires_at = statement_timestamp() + %s,
+            SET lease_token = %(token)s, lease_expires_at = statement_timestamp() + %(lease)s,
                 attempts = attempts + 1
             FROM due
             WHERE revision.document_id = due.document_id
             RETURNING revision.document_id, passage, fingerprint, attempts, lease_token
             """,
-            (limit, token, timedelta(seconds=lease_seconds)),
+            {
+                "ids": None if document_ids is None else list(document_ids),
+                "limit": limit,
+                "token": token,
+                "lease": timedelta(seconds=lease_seconds),
+            },
         ).fetchall()
     return tuple(ClaimedEmbedding(*row) for row in rows)
 
@@ -149,6 +160,72 @@ class BackfillPage:
     complete: bool = False
 
 
+def _catalog_page(
+    connection: psycopg.Connection, chain: str, after: str | None, limit: int
+) -> dict[str, str | None]:
+    rows = connection.execute(
+        """
+        SELECT item_code, item_name, manufacture_name, manufacture_item_description,
+               quantity, unit_qty
+        FROM public.products
+        WHERE chain_id = %s AND item_code > coalesce(%s, '')
+        ORDER BY item_code
+        LIMIT %s
+        """,
+        (chain, after, limit),
+    ).fetchall()
+    return {
+        code: embedding_text(
+            {
+                "item_name": title,
+                "manufacture_name": manufacturer,
+                "manufacture_item_description": description,
+                "quantity": quantity,
+                "unit_qty": unit,
+            }
+        )
+        for code, title, manufacturer, description, quantity, unit in rows
+    }
+
+
+def enroll_pilot(connection: psycopg.Connection) -> tuple[tuple[int, ...], tuple[int, int]]:
+    """Enroll one 64-row catalog page containing a duplicate passage on an empty queue."""
+    _require_idle(connection)
+    with connection.transaction():
+        _timeouts(connection)
+        # Keep the same lock order as backfill. A repeated pilot must not expand its cohort.
+        connection.execute(
+            "SELECT singleton FROM public.product_embedding_backfill FOR UPDATE NOWAIT"
+        )
+        if connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM public.product_embedding_revisions)"
+        ).fetchone()[0]:
+            raise ValueError("EMBEDDING_PILOT_QUEUE_NOT_EMPTY")
+        chains = connection.execute("SELECT id FROM public.chains ORDER BY id").fetchall()
+        for (chain,) in chains:
+            lock_catalog(connection, chain)
+            passages = _catalog_page(connection, chain, None, 64)
+            by_passage: dict[str, list[str]] = defaultdict(list)
+            for code, passage in passages.items():
+                if passage is not None:
+                    by_passage[passage].append(code)
+            pair = next((codes[:2] for codes in by_passage.values() if len(codes) >= 2), None)
+            if pair is None:
+                continue
+            reconcile(connection, chain, passages)
+            documents = dict(
+                connection.execute(
+                    """
+                    SELECT item_code, document_id FROM public.product_embedding_revisions
+                    WHERE chain_id = %s AND is_current AND item_code = ANY(%s)
+                    """,
+                    (chain, list(passages)),
+                ).fetchall()
+            )
+            return tuple(documents.values()), (documents[pair[0]], documents[pair[1]])
+    raise ValueError("EMBEDDING_PILOT_COHORT_UNAVAILABLE")
+
+
 def backfill_page(
     connection: psycopg.Connection, limit: int, *, restart: bool = False
 ) -> BackfillPage:
@@ -172,39 +249,19 @@ def backfill_page(
         for (chain,) in chains:
             lock_catalog(connection, chain)
             after = last_code if chain == chain_id else None
-            rows = connection.execute(
-                """
-                SELECT item_code, item_name, manufacture_name, manufacture_item_description,
-                       quantity, unit_qty
-                FROM public.products
-                WHERE chain_id = %s AND item_code > coalesce(%s, '')
-                ORDER BY item_code
-                LIMIT %s
-                """,
-                (chain, after, limit),
-            ).fetchall()
-            if not rows:
+            passages = _catalog_page(connection, chain, after, limit)
+            if not passages:
                 continue
-            passages = {
-                code: embedding_text(
-                    {
-                        "item_name": title,
-                        "manufacture_name": manufacturer,
-                        "manufacture_item_description": description,
-                        "quantity": quantity,
-                        "unit_qty": unit,
-                    }
-                )
-                for code, title, manufacturer, description, quantity, unit in rows
-            }
             registered = reconcile(connection, chain, passages)
             connection.execute(
                 "UPDATE public.product_embedding_backfill "
                 "SET chain_id=%s, item_code=%s, complete=false WHERE singleton",
-                (chain, rows[-1][0]),
+                (chain, next(reversed(passages))),
             )
             return BackfillPage(
-                len(rows), sum(value is not None for value in passages.values()), registered
+                len(passages),
+                sum(value is not None for value in passages.values()),
+                registered,
             )
 
         connection.execute(

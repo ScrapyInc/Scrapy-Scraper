@@ -108,3 +108,28 @@ class ZillizVectorStore:
             or data.get("upsertIds") not in ([document_id], [str(document_id)])
         ):
             raise RemoteError("ZILLIZ_UPSERT_UNCONFIRMED")
+
+    def row_count(self) -> int:
+        data = self._request("collections/get_stats")
+        if not isinstance(data, dict) or type(data.get("rowCount")) is not int:
+            raise RemoteError("ZILLIZ_RESPONSE_INVALID")
+        return data["rowCount"]
+
+    def verify_documents(self, ids: tuple[int, int]) -> bool:
+        data = _objects(
+            self._request(
+                "entities/get",
+                id=list(ids),
+                outputFields=["primary_key", *_FIELDS],
+                consistencyLevel="Strong",
+            )
+        )
+        return (
+            len(data) == 2
+            and {str(row.get("primary_key")) for row in data} == {str(doc_id) for doc_id in ids}
+            and all(
+                isinstance(row.get(field), list) and len(row[field]) == dimensions
+                for row in data
+                for field, dimensions in _FIELDS.items()
+            )
+        )

@@ -55,7 +55,7 @@ Dependencies — 2 and 4. Scope — medium. Files — config.py, embeddings/vect
 - [x] Resolve ZILLIZ_URI, ZILLIZ_TOKEN, and ZILLIZ_COLLECTION through the scraper bootstrap. Implement and test validation of explicit INT64 IDs and both expected vector fields.
 - [x] Verify that an upsert sends primary_key, vector2048, and vector768 together. Test repeated upserts by ID and distinct IDs for two products with identical text. Verify missing configuration, schema mismatches, and remote write failures are reported safely.
 - [x] Confirm the live collection schema and indexes in the hosted environment.
-- [ ] Confirm exclusive reservation of the scraper document ID range before enabling writes.
+- [x] Confirm exclusive reservation of the scraper document ID range before enabling writes.
 
 Verification: 12 stubbed Zilliz and configuration cases passed. The REST adapter uses the existing pinned httpx dependency.
 

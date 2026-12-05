@@ -5,10 +5,39 @@ import pytest
 from psycopg.errors import InsufficientPrivilege
 
 from ingestor.repository.admission import admit_run
-from ingestor.repository.embeddings import reconcile
+from ingestor.repository.embeddings import claim_due, enroll_pilot, reconcile
 from ingestor.repository.migrate import apply_migrations, load_migrations, rollback_migration
 
 ROOT = Path(__file__).resolve().parents[4]
+
+
+def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
+    db = migration_db
+    apply_migrations(db, load_migrations(ROOT))
+    run = admit_run(db, ("victory",))
+    db.execute(
+        "INSERT INTO public.products (chain_id,item_code,item_name,sample_count,run_id) "
+        "VALUES ('victory','01','Milk',1,%s)",
+        (run.id,),
+    )
+    with pytest.raises(ValueError, match="COHORT_UNAVAILABLE"):
+        enroll_pilot(db)
+    db.execute(
+        "INSERT INTO public.products (chain_id,item_code,item_name,sample_count,run_id) "
+        "VALUES ('victory','02',' Milk ',1,%s),('victory','03',' ',1,%s)",
+        (run.id, run.id),
+    )
+    cohort, pair = enroll_pilot(db)
+    assert len(cohort) == 2
+    assert set(cohort) == set(pair)
+    with pytest.raises(ValueError, match="QUEUE_NOT_EMPTY"):
+        enroll_pilot(db)
+    with db.transaction():
+        reconcile(db, "victory", {"04": "Bread"})
+    jobs = claim_due(db, 64, document_ids=cohort)
+    assert {job.document_id for job in jobs} == set(cohort)
+    assert [job.passage for job in jobs] == ["Milk", "Milk"]
+    assert [job.passage for job in claim_due(db, 64)] == ["Bread"]
 
 
 def test_product_revisions_and_migration_preserve_catalog_contract(migration_db):
