@@ -148,7 +148,7 @@ The refresh workflow can drain committed embedding work after a catalog
 publication. Configure the embedding settings in the
 [configuration guide](configuration.md#embedding-services) and set the repository
 variable EMBEDDING_DRAIN_AFTER_REFRESH to 1 after the collection and ID range are
-verified. Store NVIDIA_API_KEY, ZILLIZ_URI, and ZILLIZ_TOKEN as Actions secrets.
+verified. Store NVIDIA_NIM_KEY, ZILLIZ_URI, and ZILLIZ_TOKEN as Actions secrets.
 Set ZILLIZ_COLLECTION and any EMBEDDING_BATCH_SIZE override as repository
 variables. A failed drain is reported in embedding events and the catalog
 refresh keeps its own outcome.

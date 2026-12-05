@@ -8,7 +8,7 @@ Each eligible supermarket product has its own document in the existing Zilliz co
 
 1. Keep the existing XML collection, aggregation, and chain lease checks. Build embedding text from each eligible final row in repository/publication.py.
 2. In the catalog replacement transaction, reconcile the embedding state for each product. Keep its existing document ID and work state when the input text and embedding configuration match. For a new product or a changed input, allocate a new document ID, record pending work, and update the product's current mapping. Clear the mapping for a removed product or one that becomes ineligible. A failed refresh rolls back the catalog and the embedding work together.
-3. The scraper worker claims due jobs from PostgreSQL in a short transaction using SKIP LOCKED and expiring lease tokens. After commit, send one text input per claimed product to NVIDIA NIM in passage mode. EMBEDDING_BATCH_SIZE is a positive integer with default 16.
+3. The scraper worker claims due jobs from PostgreSQL in a short transaction using SKIP LOCKED and expiring lease tokens. After commit, send one text input per claimed product to NVIDIA NIM in passage mode using NVIDIA_NIM_KEY. EMBEDDING_BATCH_SIZE is a positive integer with default 16.
 4. Request 2,048 dimensions from nvidia/nemotron-3.5-embed-8b. Validate the response by input index, then take the first 768 values from each vector and L2-normalize them. Validate that both vectors are finite and the normalization succeeded.
 5. Upsert one document per claimed product revision into Zilliz. Send its allocated INT64 primary_key, vector2048, and vector768 together. After Zilliz accepts the upsert, mark that revision ready using the claim token. Backfill uses the same pipeline.
 

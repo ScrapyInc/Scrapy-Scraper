@@ -16,6 +16,7 @@ def test_nvidia_batches_keep_duplicates_and_reorder_by_response_index(env, expec
     sent = []
 
     def respond(request):
+        assert request.headers["Authorization"] == "Bearer stub"
         body = json.loads(request.content)
         batch = body.pop("input")
         assert body == {

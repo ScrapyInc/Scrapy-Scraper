@@ -113,7 +113,7 @@ def load_embedding_service_settings(env: Mapping[str, str]) -> EmbeddingServiceS
             raise ConfigurationError(f"{name} is required")
         return value
 
-    nvidia_key = required("NVIDIA_API_KEY")
+    nvidia_key = required("NVIDIA_NIM_KEY")
     zilliz_uri = required("ZILLIZ_URI")
     try:
         parsed = urlsplit(zilliz_uri)

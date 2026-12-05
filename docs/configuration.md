@@ -60,7 +60,7 @@ the launching process. The examples below use placeholders.
 
 | Variable | Value |
 |---|---|
-| NVIDIA_API_KEY | NVIDIA NIM API key |
+| NVIDIA_NIM_KEY | NVIDIA NIM API key |
 | EMBEDDING_BATCH_SIZE | Positive input count per call. Default 16 |
 | ZILLIZ_URI | HTTPS cluster endpoint such as https://cluster.example.invalid |
 | ZILLIZ_TOKEN | Zilliz API key or username and password joined by a colon |

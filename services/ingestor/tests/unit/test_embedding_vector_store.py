@@ -9,7 +9,7 @@ from ingestor.embeddings.remote import RemoteError
 from ingestor.embeddings.vector_store import ZillizVectorStore
 
 ENV = {
-    "NVIDIA_API_KEY": "fake-nvidia-secret",
+    "NVIDIA_NIM_KEY": "fake-nvidia-secret",
     "ZILLIZ_URI": "https://test.example:19530/",
     "ZILLIZ_TOKEN": "fake-zilliz-secret",
     "ZILLIZ_COLLECTION": "products",
@@ -145,6 +145,7 @@ def test_worker_configuration_requires_all_credentials_and_collection(name):
 
 def test_zilliz_config_redacts_endpoint_and_credentials():
     config = load_embedding_service_settings(ENV)
+    assert config.nvidia_api_key == ENV["NVIDIA_NIM_KEY"]
     assert "fake-" not in repr(config)
     assert "test.example" not in repr(config)
     assert config.zilliz_uri == "https://test.example:19530"

@@ -66,7 +66,7 @@ jobs:
           DATABASE_SSLROOTCERT: Temp/database-ca.crt
           EMBEDDING_DRAIN_AFTER_REFRESH: ${{ vars.EMBEDDING_DRAIN_AFTER_REFRESH }}
           EMBEDDING_BATCH_SIZE: ${{ vars.EMBEDDING_BATCH_SIZE || '16' }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_NIM_KEY: ${{ secrets.NVIDIA_NIM_KEY }}
           ZILLIZ_URI: ${{ secrets.ZILLIZ_URI }}
           ZILLIZ_TOKEN: ${{ secrets.ZILLIZ_TOKEN }}
           ZILLIZ_COLLECTION: ${{ vars.ZILLIZ_COLLECTION }}
