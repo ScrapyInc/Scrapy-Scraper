@@ -56,6 +56,23 @@ NVIDIA and Zilliz. It covers duplicate text across chains, both vector lengths,
 outages and retries, stale leases and revisions, and concurrent catalog
 publication during backfill.
 
+On 2026-12-05, the live Zilliz collection passed the scraper's metadata
+checks. It has an explicit INT64 primary key with Auto ID disabled and
+FLOAT_VECTOR fields of 2,048 and 768 dimensions, each with an AUTOINDEX index
+using COSINE similarity. Collection statistics reported zero rows at the
+time of the check. Confirm exclusive use of the scraper ID range before any
+writer is enabled.
+
+A read-only PostgreSQL check found migrations 007 and 008 pending. The local
+scraper environment check found the three Zilliz settings configured and
+NVIDIA_NIM_KEY missing. At repository scope, the GitHub Actions credential
+and variable settings for embeddings were absent.
+
+A bounded read-only catalog count on 2026-12-05 found 125,257 eligible rows
+out of 125,257 current products. The two float32 vectors would total about
+1.41 GB of raw payload for that snapshot. The hosted storage measurement
+will also include indexes, metadata and any superseded documents.
+
 The hosted pilot remains pending. Record the observed values from the
 [embedding runbook](operations.md#hosted-pilot) here before a bulk run.
 
@@ -68,4 +85,5 @@ The hosted pilot remains pending. Record the observed values from the
 | Duplicate-passage products have separate ready IDs | Pending |
 | Zilliz storage and row count before and after | Pending |
 | Superseded document count | Pending |
-| Current eligible catalog count and full-run estimate | Pending |
+| Eligible catalog count at preflight | 125,257 |
+| Full-run duration and measured storage estimate | Pending |
