@@ -26,6 +26,7 @@ class Settings:
     log_level: str
     log_env: str
     app_version: str
+    embedding_batch_size: int = 16
 
 
 def _positive(
@@ -93,4 +94,5 @@ def load_settings(
         log_level=level,
         log_env=env.get("LOG_ENV", "development"),
         app_version=env.get("APP_VERSION") or env.get("GITHUB_SHA") or "unknown",
+        embedding_batch_size=_positive(env, "EMBEDDING_BATCH_SIZE", 16),
     )

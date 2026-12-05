@@ -37,8 +37,10 @@ Verification: 39 publication and refresh-worker integration tests passed. Covere
 
 Dependencies — 1. Scope — medium. Files — config.py, embeddings/client.py, and unit client and config tests.
 
-- [ ] Validate EMBEDDING_BATCH_SIZE as a positive integer with default 16. Request 2,048 dimensions in passage mode and derive 768 dimensions locally by truncating and L2-normalizing.
-- [ ] With a stub transport, verify 33 inputs yield batches of 16/16/1 by default and 8/8/8/8/1 with override 8. Preserve duplicate inputs from different products. Verify out-of-order results map by response index and malformed or non-finite vectors fail validation.
+- [x] Validate EMBEDDING_BATCH_SIZE as a positive integer with default 16. Request 2,048 dimensions in passage mode and derive 768 dimensions locally by truncating and L2-normalizing.
+- [x] With a stub transport, verify 33 inputs yield batches of 16/16/1 by default and 8/8/8/8/1 with override 8. Preserve duplicate inputs from different products. Verify out-of-order results map by response index and malformed or non-finite vectors fail validation.
+
+Verification: 14 stubbed client and configuration cases passed, including 33-input batch sizing, positional results and invalid vectors.
 
 ### Checkpoint B
 
