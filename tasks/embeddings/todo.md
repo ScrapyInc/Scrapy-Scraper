@@ -44,7 +44,9 @@ Verification: 14 stubbed client and configuration cases passed, including 33-inp
 
 ### Checkpoint B
 
-- [ ] Run publication and NVIDIA client tests. Confirm a simulated outage leaves the new catalog readable and work durable.
+- [x] Run publication and NVIDIA client tests. Confirm a simulated outage leaves the new catalog readable and work durable.
+
+Verification: NVIDIA was stubbed to return a rate limit after publication. The catalog remained readable and work resumed on the original document IDs.
 
 ## 5. Connect to the existing Zilliz collection
 
@@ -59,13 +61,15 @@ Verification: 12 stubbed Zilliz and configuration cases passed. The REST adapter
 
 Dependencies — 2–5. Scope — medium. Files — repository/embeddings.py, embeddings/worker.py, cli.py, refresh workflow, and worker integration tests.
 
-- [ ] Run a bounded post-refresh drain and expose a resume command. Claim committed jobs, embed and upsert outside the database transaction, then mark the matching revision ready after Zilliz accepts it.
-- [ ] Test concurrent workers, lease expiry, retry after a Zilliz timeout, and restart after an upsert that succeeded before the ready update. A stale upsert must never overwrite the current revision's Zilliz document.
-- [ ] Test a provider outage and a Zilliz outage. In both cases, verify published products stay readable and the work can resume.
+- [x] Run a bounded post-refresh drain and expose a resume command. Claim committed jobs, embed and upsert outside the database transaction, then mark the matching revision ready after Zilliz accepts it.
+- [x] Test concurrent workers, lease expiry, retry after a Zilliz timeout, and restart after an upsert that succeeded before the ready update. A stale upsert must never overwrite the current revision's Zilliz document.
+- [x] Test a provider outage and a Zilliz outage. In both cases, verify published products stay readable and the work can resume.
 
 ### Checkpoint C
 
-- [ ] Verify a fixture refresh, embedding batch, and Zilliz upsert end to end. Confirm that identical text across two chains results in two ready document IDs, each with both vectors.
+- [x] Verify a fixture refresh, embedding batch, and Zilliz upsert end to end. Confirm that identical text across two chains results in two ready document IDs, each with both vectors.
+
+Verification: 47 publication and worker integration cases passed, including a two-chain fixture refresh, separate IDs for identical text, both vectors per document, SKIP LOCKED, lease expiry, stale writes, input isolation, outages, and replay after a successful write.
 
 ## 7. Backfill the existing catalog
 

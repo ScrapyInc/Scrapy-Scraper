@@ -6,10 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Full refresh (writes products), or source-only probe/pilot
+        description: Refresh, resume embeddings, or run a source-only probe/pilot
         type: choice
         options:
           - refresh
+          - embeddings-drain
           - probe
           - pilot
         default: refresh
@@ -23,7 +24,7 @@ permissions:
 jobs:
   refresh:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 47
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       TEMP: ${{ github.workspace }}/Temp
@@ -47,7 +48,7 @@ jobs:
         run: |
           case "$GITHUB_EVENT_NAME:$RUN_MODE" in
             schedule:scheduled|workflow_dispatch:probe|workflow_dispatch:pilot) ;;
-            workflow_dispatch:refresh) ;;
+            workflow_dispatch:refresh|workflow_dispatch:embeddings-drain) ;;
             *) echo 'Unsupported workflow mode' >&2; exit 2 ;;
           esac
       - uses: ./.github/actions/setup-ingestor
@@ -57,12 +58,18 @@ jobs:
       - name: Production collection pilot without database access
         if: env.RUN_MODE == 'pilot'
         run: .venv312/bin/python -m ingestor.cli pilot
-      - name: Refresh authorized or scheduled run
-        if: env.RUN_MODE == 'refresh' || env.RUN_MODE == 'scheduled'
+      - name: Refresh catalog or resume embeddings
+        if: env.RUN_MODE == 'refresh' || env.RUN_MODE == 'scheduled' || env.RUN_MODE == 'embeddings-drain'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
           DATABASE_SSLROOTCERT: Temp/database-ca.crt
+          EMBEDDING_DRAIN_AFTER_REFRESH: ${{ vars.EMBEDDING_DRAIN_AFTER_REFRESH }}
+          EMBEDDING_BATCH_SIZE: ${{ vars.EMBEDDING_BATCH_SIZE || '16' }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          ZILLIZ_URI: ${{ secrets.ZILLIZ_URI }}
+          ZILLIZ_TOKEN: ${{ secrets.ZILLIZ_TOKEN }}
+          ZILLIZ_COLLECTION: ${{ vars.ZILLIZ_COLLECTION }}
         shell: bash
         run: |
           set -euo pipefail
@@ -80,6 +87,7 @@ jobs:
             exit 2
           fi
           case "$RUN_MODE" in
+            embeddings-drain) .venv312/bin/python -m ingestor.cli embeddings-drain ;;
             scheduled) .venv312/bin/python -m ingestor.cli scheduled ;;
             refresh)
               if [[ -n "$AUTHORIZED_RUN_ID" ]]; then

@@ -9,6 +9,7 @@ from uuid import UUID
 
 from .chains import CHAINS
 from .config import ConfigurationError, load_settings
+from .embeddings.worker import DEFAULT_DRAIN_LIMIT, run_embedding_drain
 from .environment import EnvironmentFileError, load_environment
 from .logging import create_logger
 from .logging.types import Transport
@@ -33,6 +34,16 @@ def _branches(value: str) -> int:
         return count
     except ValueError:
         raise argparse.ArgumentTypeError("Branch count must be 1..3") from None
+
+
+def _embedding_limit(value: str) -> int:
+    try:
+        limit = int(value)
+        if not 1 <= limit <= 1000:
+            raise ValueError
+        return limit
+    except ValueError:
+        raise argparse.ArgumentTypeError("Embedding limit must be 1..1000") from None
 
 
 def _chains(value: str) -> tuple[str, ...]:
@@ -61,6 +72,8 @@ def _parser() -> argparse.ArgumentParser:
         "pilot", help="Validate production collection without database writes"
     )
     pilot.add_argument("--chains", type=_chains)
+    embeddings = commands.add_parser("embeddings-drain", help="Resume due product embedding work")
+    embeddings.add_argument("--limit", type=_embedding_limit, default=DEFAULT_DRAIN_LIMIT)
     return parser
 
 
@@ -77,7 +90,7 @@ def main(
         process = load_environment(env)
         settings = load_settings(
             process,
-            require_database=args.command in ("refresh", "scheduled")
+            require_database=args.command in ("refresh", "scheduled", "embeddings-drain")
             or getattr(args, "require_database", False),
         )
         chains = getattr(args, "chains", None) or settings.enabled_chains
@@ -113,6 +126,21 @@ def main(
             from .pilot import run_pilot
 
             return run_pilot(chains, settings, logger, provider_factory or PublishedProvider)
+        if args.command == "embeddings-drain":
+            try:
+                connect = connection_factory or make_connection_factory(
+                    settings.database_url or "", env=process
+                )
+            except DatabaseConnectionError as error:
+                logger.error(
+                    "configuration.invalid",
+                    "Database connection configuration is invalid",
+                    error_code=str(error),
+                )
+                return 2
+            return run_embedding_drain(
+                connect, process, settings.embedding_batch_size, logger, limit=args.limit
+            )
         if args.command in ("refresh", "scheduled"):
             execution_id = process.get("GITHUB_RUN_ID", "")
             attempt = process.get("GITHUB_RUN_ATTEMPT", "1")
@@ -149,6 +177,14 @@ def main(
                     logger=logger,
                     cancelled=cancelled,
                 )
+                if process.get("EMBEDDING_DRAIN_AFTER_REFRESH") == "1":
+                    parameters["after_publication"] = lambda: run_embedding_drain(
+                        connect,
+                        process,
+                        settings.embedding_batch_size,
+                        logger,
+                        cancelled=cancelled.is_set,
+                    )
                 return (
                     run_manual(args.run_id, **parameters)
                     if args.command == "refresh"
