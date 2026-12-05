@@ -632,3 +632,55 @@ def test_failed_post_publication_callback_leaves_refresh_successful(harness):
     assert get_run_status(db, run.id).status == "SUCCEEDED"
     assert "embeddings.drain_failed" in str(capture.records)
     assert "private remote details" not in str(capture.records)
+
+
+def test_backfill_waits_for_concurrent_publication_and_reads_the_new_catalog(harness, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ingestor.repository import embeddings, publication
+
+    db, _, _ = harness
+    initial = admit_run(db, ("victory",))
+    code, _ = execute(harness, initial.id, lambda chain, *_: FixtureProvider(chain))
+    assert code == 0
+    with db.transaction():
+        db.execute("UPDATE public.products SET item_name='Old description' WHERE item_code='007'")
+        db.execute(
+            "INSERT INTO public.products(chain_id,item_code,item_name,sample_count,run_id) "
+            "VALUES ('victory','000','Removed',1,%s)",
+            (initial.id,),
+        )
+        reconcile(db, "victory", {"007": "Old description", "000": "Removed"})
+    run = admit_run(db, ("victory",))
+    publication_locked = Event()
+    backfill_started = Event()
+    lock = embeddings.lock_catalog
+
+    def hold_publication(connection, chain):
+        lock(connection, chain)
+        publication_locked.set()
+        assert backfill_started.wait(4)
+
+    def track_backfill(connection, chain):
+        if chain == "victory":
+            backfill_started.set()
+        lock(connection, chain)
+
+    monkeypatch.setattr(publication, "lock_catalog", hold_publication)
+    monkeypatch.setattr(embeddings, "lock_catalog", track_backfill)
+
+    def do_backfill():
+        with psycopg.connect(db.info.dsn, autocommit=True) as connection:
+            connection.execute("SET ROLE supermarket_ingestor")
+            return embeddings.backfill_page(connection, 10)
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        catalog = threads.submit(execute, harness, run.id, lambda chain, *_: FixtureProvider(chain))
+        assert publication_locked.wait(4)
+        backfill = threads.submit(do_backfill)
+        assert backfill.result().registered == 0
+        assert catalog.result()[0] == 0
+
+    assert db.execute(
+        "SELECT item_code,passage FROM public.product_embedding_revisions WHERE is_current"
+    ).fetchall() == [("007", "Private fixture product\n60 ml")]

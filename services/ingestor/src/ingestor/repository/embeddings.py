@@ -8,16 +8,16 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from ..embeddings.text import fingerprint
+from ..embeddings.text import embedding_text, fingerprint
 from .admission import _require_idle, _timeouts
 
 
 def reconcile(
     connection: psycopg.Connection, chain_id: str, passages: Mapping[str, str | None]
-) -> None:
+) -> int:
     """Register changed passages. The caller serializes writers for this chain."""
     if not passages:
-        return
+        return 0
     candidates = Jsonb(
         [
             {
@@ -38,7 +38,7 @@ def reconcile(
         """,
         (candidates, chain_id),
     )
-    connection.execute(
+    return connection.execute(
         """
         INSERT INTO public.product_embedding_revisions (chain_id, item_code, passage, fingerprint)
         SELECT %s, item_code, passage, fingerprint
@@ -51,7 +51,7 @@ def reconcile(
           )
         """,
         (chain_id, candidates, chain_id),
-    )
+    ).rowcount
 
 
 def lock_catalog(connection: psycopg.Connection, chain_id: str) -> None:
@@ -139,3 +139,89 @@ def finish_claim(
             ).rowcount
             == 1
         )
+
+
+@dataclass(frozen=True, slots=True)
+class BackfillPage:
+    scanned: int = 0
+    eligible: int = 0
+    registered: int = 0
+    complete: bool = False
+
+
+def backfill_page(
+    connection: psycopg.Connection, limit: int, *, restart: bool = False
+) -> BackfillPage:
+    """Visit a bounded keyset page and commit its cursor with the revisions."""
+    _require_idle(connection)
+    with connection.transaction():
+        _timeouts(connection)
+        chain_id, last_code, complete = connection.execute(
+            "SELECT chain_id, item_code, complete FROM public.product_embedding_backfill "
+            "WHERE singleton FOR UPDATE"
+        ).fetchone()
+        if restart:
+            chain_id, last_code, complete = None, None, False
+        if complete:
+            return BackfillPage(complete=True)
+
+        chains = connection.execute(
+            "SELECT id FROM public.chains WHERE id >= coalesce(%s, '') ORDER BY id",
+            (chain_id,),
+        ).fetchall()
+        for (chain,) in chains:
+            lock_catalog(connection, chain)
+            after = last_code if chain == chain_id else None
+            rows = connection.execute(
+                """
+                SELECT item_code, item_name, manufacture_name, manufacture_item_description,
+                       quantity, unit_qty
+                FROM public.products
+                WHERE chain_id = %s AND item_code > coalesce(%s, '')
+                ORDER BY item_code
+                LIMIT %s
+                """,
+                (chain, after, limit),
+            ).fetchall()
+            if not rows:
+                continue
+            passages = {
+                code: embedding_text(
+                    {
+                        "item_name": title,
+                        "manufacture_name": manufacturer,
+                        "manufacture_item_description": description,
+                        "quantity": quantity,
+                        "unit_qty": unit,
+                    }
+                )
+                for code, title, manufacturer, description, quantity, unit in rows
+            }
+            registered = reconcile(connection, chain, passages)
+            connection.execute(
+                "UPDATE public.product_embedding_backfill "
+                "SET chain_id=%s, item_code=%s, complete=false WHERE singleton",
+                (chain, rows[-1][0]),
+            )
+            return BackfillPage(
+                len(rows), sum(value is not None for value in passages.values()), registered
+            )
+
+        connection.execute(
+            "UPDATE public.product_embedding_backfill SET chain_id=NULL, item_code=NULL, "
+            "complete=true WHERE singleton"
+        )
+        return BackfillPage(complete=True)
+
+
+def queue_counts(connection: psycopg.Connection) -> dict[str, int]:
+    pending, ready, failed, superseded = connection.execute(
+        """
+        SELECT count(*) FILTER (WHERE is_current AND status = 'pending'),
+               count(*) FILTER (WHERE is_current AND status = 'ready'),
+               count(*) FILTER (WHERE is_current AND status = 'failed'),
+               count(*) FILTER (WHERE NOT is_current)
+        FROM public.product_embedding_revisions
+        """
+    ).fetchone()
+    return {"pending": pending, "ready": ready, "failed": failed, "superseded": superseded}

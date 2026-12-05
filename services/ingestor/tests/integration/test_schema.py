@@ -27,7 +27,7 @@ def insert_product(db, run_id, *, code="001234", price="10.9000", sample_count=1
     )
 
 
-def test_six_domain_tables_and_ten_chains_are_seeded_with_one_deferred(db):
+def test_domain_tables_and_ten_chains_are_seeded_with_one_deferred(db):
     tables = db.execute("SELECT tablename FROM pg_tables WHERE schemaname='public'").fetchall()
     assert {row[0] for row in tables} == {
         "chains",
@@ -36,6 +36,8 @@ def test_six_domain_tables_and_ten_chains_are_seeded_with_one_deferred(db):
         "refresh_run_chains",
         "chain_leases",
         "schedule_claims",
+        "product_embedding_revisions",
+        "product_embedding_backfill",
     }
     chains = db.execute("SELECT id, enabled FROM public.chains").fetchall()
     assert len(chains) == 10

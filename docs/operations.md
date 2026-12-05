@@ -102,3 +102,66 @@ refreshing, then run a full refresh to recover source fields missing from earlie
 normalized rows. Never run the older worker after applying 003. The API must
 replace its old product SQL/field mappings and own normalization/search derivation.
 No production migration is implied by merging documentation.
+
+## Product embedding enrollment and drain
+
+Apply migrations 007 and 008 before running a refresh on this version.
+Migration 007 holds revisions and ready mappings. Migration 008 holds the
+backfill cursor. Review the existing collection and the scraper's reserved
+document ID range before enabling writes. Use the
+[embedding configuration](configuration.md#embedding-services) settings.
+
+Use the scraper's Python 3.12 environment from the repository root:
+
+    python -m ingestor.cli embeddings-backfill --pages 4 --page-size 250
+    python -m ingestor.cli embeddings-drain --limit 128
+
+Backfill reads the current catalog, registers pending work and commits the
+keyset cursor with each page. Run the same command until its summary reports
+complete. A new backfill invocation resumes from the saved position. Use
+--restart on the first invocation of a new pass after a text format or model
+change. A normal rerun skips unchanged revisions. Publication uses the same
+chain lock and reconciliation as backfill, so chain replacements remain the
+source of truth for additions, changes, and removals.
+
+Each backfill summary gives scanned, eligible, registered, and skipped totals
+for that invocation. Skipped includes ineligible products and unchanged work.
+Pending, ready, failed, and superseded are snapshot counts from PostgreSQL.
+A successful drain logs claimed and ready counts, and any retries, permanent
+input errors, or superseded claims that lost their fence. Document resolution
+uses public.ready_product_embeddings. Failed input becomes eligible for fresh
+work when the product's embedding input changes.
+
+A price-only refresh keeps the document ID, current revision and work status.
+A refresh that changes text allocates a fresh ID. Superseded Zilliz rows can
+persist after refresh or delayed writes. Track their growth and follow the
+collection's retention rules before any cleanup. For rollback, pause drains
+and consumption of ready mappings, then revert the writer while preserving
+the embedding tables and sequence. Run a fresh backfill with the embedding-aware
+writer before resuming use of ready mappings. Use migration rollback only after
+coordinating database and collection state under the same retention rules.
+
+### Hosted pilot
+
+Run an authorized pilot on the actual hosted runner against the existing
+collection before a bulk backfill or enabling automatic drains. Before writing,
+confirm explicit INT64 primary_key with Auto ID off, FLOAT_VECTOR fields
+vector2048 and vector768 with their named dimensions, and AUTOINDEX/COSINE
+on both. Confirm the scraper's ID range is reserved. Capture the ready
+mapping count, existing Zilliz storage, and row count at baseline.
+
+Limit the pilot queue to at most 1,000 eligible product revisions. Include two
+distinct chain/product keys with the same formatted passage. Pause other
+drainers during the measurement. Use the drain's limit as a second cap. If the
+time budget interrupts the pilot, resume only for the remaining pilot work.
+Confirm the two products have different ready IDs and both vectors per
+document, without logging the passages or vectors.
+
+Record elapsed time, the increase in distinct ready documents, retry and failed
+counts, superseded rows, and storage before and after. Divide the number of
+new ready documents by elapsed minutes. Compare the storage change and
+throughput against the current eligible catalog count. The raw float32 vector
+payload is 11,264 bytes per product. Allow additional capacity for indexes,
+metadata, and superseded rows. Record measurements in the
+[pilot evidence](pilot-results.md#embedding-ingestion) before authorizing bulk
+draining.

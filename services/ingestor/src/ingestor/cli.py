@@ -9,6 +9,7 @@ from uuid import UUID
 
 from .chains import CHAINS
 from .config import ConfigurationError, load_settings
+from .embeddings.backfill import run_embedding_backfill
 from .embeddings.worker import DEFAULT_DRAIN_LIMIT, run_embedding_drain
 from .environment import EnvironmentFileError, load_environment
 from .logging import create_logger
@@ -43,7 +44,7 @@ def _embedding_limit(value: str) -> int:
             raise ValueError
         return limit
     except ValueError:
-        raise argparse.ArgumentTypeError("Embedding limit must be 1..1000") from None
+        raise argparse.ArgumentTypeError("Embedding count must be 1..1000") from None
 
 
 def _chains(value: str) -> tuple[str, ...]:
@@ -74,6 +75,10 @@ def _parser() -> argparse.ArgumentParser:
     pilot.add_argument("--chains", type=_chains)
     embeddings = commands.add_parser("embeddings-drain", help="Resume due product embedding work")
     embeddings.add_argument("--limit", type=_embedding_limit, default=DEFAULT_DRAIN_LIMIT)
+    backfill = commands.add_parser("embeddings-backfill", help="Queue pages of existing products")
+    backfill.add_argument("--page-size", type=_embedding_limit, default=250)
+    backfill.add_argument("--pages", type=_embedding_limit, default=4)
+    backfill.add_argument("--restart", action="store_true", help="Begin a new pass from the start")
     return parser
 
 
@@ -90,7 +95,8 @@ def main(
         process = load_environment(env)
         settings = load_settings(
             process,
-            require_database=args.command in ("refresh", "scheduled", "embeddings-drain")
+            require_database=args.command
+            in ("refresh", "scheduled", "embeddings-drain", "embeddings-backfill")
             or getattr(args, "require_database", False),
         )
         chains = getattr(args, "chains", None) or settings.enabled_chains
@@ -126,7 +132,7 @@ def main(
             from .pilot import run_pilot
 
             return run_pilot(chains, settings, logger, provider_factory or PublishedProvider)
-        if args.command == "embeddings-drain":
+        if args.command in ("embeddings-drain", "embeddings-backfill"):
             try:
                 connect = connection_factory or make_connection_factory(
                     settings.database_url or "", env=process
@@ -138,6 +144,14 @@ def main(
                     error_code=str(error),
                 )
                 return 2
+            if args.command == "embeddings-backfill":
+                return run_embedding_backfill(
+                    connect,
+                    logger,
+                    pages=args.pages,
+                    page_size=args.page_size,
+                    restart=args.restart,
+                )
             return run_embedding_drain(
                 connect, process, settings.embedding_batch_size, logger, limit=args.limit
             )

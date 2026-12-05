@@ -30,7 +30,7 @@ def test_daily_claim_reserves_all_configured_active_chains_and_is_idempotent(sch
     assert claim_daily_run(schedule_db, date(2026, 7, 15), chains).outcome == "ALREADY_CLAIMED"
     assert schedule_db.execute(
         "SELECT count(*) FROM public.chain_leases WHERE run_id=%s", (result.run_id,)
-    ).fetchone() == (8,)
+    ).fetchone() == (len(chains),)
     assert schedule_db.execute(
         "SELECT origin,dispatch_state FROM public.refresh_runs"
     ).fetchone() == ("SCHEDULED", "NOT_REQUIRED")

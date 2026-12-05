@@ -156,3 +156,24 @@ def test_after_refresh_drain_is_opt_in(monkeypatch):
     )
     assert callbacks[0] is None
     assert callable(callbacks[1])
+
+
+def test_backfill_dispatches_without_remote_credentials(monkeypatch):
+    from ingestor import cli
+
+    calls = []
+
+    def backfill(connect, logger, *, pages, page_size, restart):
+        calls.append((pages, page_size, restart))
+        return 0
+
+    monkeypatch.setattr(cli, "run_embedding_backfill", backfill)
+    assert (
+        cli.main(
+            ["embeddings-backfill", "--pages", "2", "--page-size", "10", "--restart"],
+            env={"DATABASE_URL": "postgresql://user@db.test/test"},
+            connection_factory=object(),
+        )
+        == 0
+    )
+    assert calls == [(2, 10, True)]

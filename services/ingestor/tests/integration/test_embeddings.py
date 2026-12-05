@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import psycopg
 import pytest
 from psycopg.errors import InsufficientPrivilege
 
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[4]
 
 def test_product_revisions_and_migration_preserve_catalog_contract(migration_db):
     db = migration_db
-    migrations = load_migrations(ROOT)
+    migrations = load_migrations(ROOT)[:7]
     apply_migrations(db, migrations[:-1])
     run = admit_run(db, ("victory", "rami-levy"))
     db.execute(
@@ -72,3 +73,71 @@ def test_product_revisions_and_migration_preserve_catalog_contract(migration_db)
         None,
     )
     assert catalog() == original
+
+
+def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_db):
+    import httpx
+
+    from ingestor.embeddings.client import NvidiaEmbedder
+    from ingestor.embeddings.vector_store import ZillizVectorStore
+    from ingestor.embeddings.worker import drain
+    from ingestor.repository.embeddings import BackfillPage, backfill_page, queue_counts
+
+    db = migration_db
+    migrations = load_migrations(ROOT)
+    apply_migrations(db, migrations)
+    run = admit_run(db, ("victory", "rami-levy"))
+    db.execute(
+        "INSERT INTO public.products (chain_id,item_code,item_name,quantity,unit_qty,"
+        "sample_count,run_id) VALUES "
+        "('rami-levy','001','Milk','01.50','L',1,%s),"
+        "('victory','002','   ','1','L',1,%s),"
+        "('victory','003','Milk','01.50','L',1,%s)",
+        (run.id, run.id, run.id),
+    )
+
+    with db.transaction():
+        db.execute(
+            "CREATE FUNCTION public.block_cursor() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'fixture cursor failure'; END $$"
+        )
+        db.execute(
+            "CREATE TRIGGER block_cursor BEFORE UPDATE ON public.product_embedding_backfill "
+            "FOR EACH ROW EXECUTE FUNCTION public.block_cursor()"
+        )
+    with pytest.raises(psycopg.errors.RaiseException, match="fixture cursor failure"):
+        backfill_page(db, 1)
+    assert queue_counts(db)["pending"] == 0
+    db.execute("DROP TRIGGER block_cursor ON public.product_embedding_backfill")
+
+    with psycopg.connect(db.info.dsn, autocommit=True) as first:
+        first.execute("SET ROLE supermarket_ingestor")
+        assert backfill_page(first, 1) == BackfillPage(1, 1, 1)
+
+    with psycopg.connect(db.info.dsn, autocommit=True) as resumed:
+        resumed.execute("SET ROLE supermarket_ingestor")
+        assert backfill_page(resumed, 1) == BackfillPage(1, 0, 0)
+        assert backfill_page(resumed, 1) == BackfillPage(1, 1, 1)
+        assert backfill_page(resumed, 1).complete
+        assert backfill_page(resumed, 1).complete
+        resumed.execute("UPDATE public.product_embedding_revisions SET status='ready'")
+        assert queue_counts(resumed) == {"pending": 0, "ready": 2, "failed": 0, "superseded": 0}
+        assert backfill_page(resumed, 3, restart=True) == BackfillPage(1, 1, 0)
+        assert backfill_page(resumed, 3) == BackfillPage(2, 1, 0)
+
+        def forbid_remote_calls(_):
+            pytest.fail("Unchanged ready products must not make remote calls")
+
+        with httpx.Client(transport=httpx.MockTransport(forbid_remote_calls)) as http:
+            result = drain(
+                resumed,
+                NvidiaEmbedder(http, "stub"),
+                ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
+                batch_size=16,
+            )
+        assert result.claimed == 0
+    rollback_migration(db, migrations, version="008")
+    assert db.execute("SELECT to_regclass('public.product_embedding_backfill')").fetchone() == (
+        None,
+    )
+    assert queue_counts(db)["ready"] == 2

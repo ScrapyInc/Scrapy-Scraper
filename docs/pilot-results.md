@@ -48,3 +48,24 @@ database capacity measurement.
   CLI dispatch was rejected with HTTP 401; operator can manually run Scraper CI
   on feature/scraper-foundation with source_pilot enabled after ci.yml is
   registered on main. The missing default-branch workflow currently blocks the UI.
+
+## Embedding ingestion
+
+The local suite exercises a disposable PostgreSQL catalog with HTTP stubs for
+NVIDIA and Zilliz. It covers duplicate text across chains, both vector lengths,
+outages and retries, stale leases and revisions, and concurrent catalog
+publication during backfill.
+
+The hosted pilot remains pending. Record the observed values from the
+[embedding runbook](operations.md#hosted-pilot) here before a bulk run.
+
+| Hosted pilot measure | Observed |
+|---|---|
+| Eligible products selected | Pending |
+| Distinct ready documents and elapsed time | Pending |
+| Ready documents per minute | Pending |
+| Retry and permanent failure counts | Pending |
+| Duplicate-passage products have separate ready IDs | Pending |
+| Zilliz storage and row count before and after | Pending |
+| Superseded document count | Pending |
+| Current eligible catalog count and full-run estimate | Pending |

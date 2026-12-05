@@ -9,7 +9,7 @@ Dependencies — none. Scope — small. Files — embeddings/text.py and tests/u
 - [x] Implement the five-field text contract and reproducible configuration fingerprint from plan.md.
 - [x] Verify Hebrew, whitespace, repeated descriptions, missing names, leading zeros, and decimal quantities. Verify that changes to price preserve the fingerprint and changes to the formatted text or embedding contract update it.
 
-Verification: 8 focused tests passed. Ruff lint and format checks and the package build passed. The two manual refresh unit failures reproduce on the pre-embedding baseline.
+Verification: 8 focused tests passed. Ruff lint and format checks and the package build passed. The two manual refresh unit failures reproduced on the pre-embedding baseline and were addressed by updating the database mocks.
 
 ## 2. Add PostgreSQL work state and document IDs
 
@@ -52,8 +52,9 @@ Verification: NVIDIA was stubbed to return a rate limit after publication. The c
 
 Dependencies — 2 and 4. Scope — medium. Files — config.py, embeddings/vector_store.py, dependency manifest, vector store tests, and configuration docs.
 
-- [x] Resolve ZILLIZ_URI, ZILLIZ_TOKEN, and ZILLIZ_COLLECTION through the scraper bootstrap. Verify explicit INT64 IDs and both expected vector fields in the existing collection.
+- [x] Resolve ZILLIZ_URI, ZILLIZ_TOKEN, and ZILLIZ_COLLECTION through the scraper bootstrap. Implement and test validation of explicit INT64 IDs and both expected vector fields.
 - [x] Verify that an upsert sends primary_key, vector2048, and vector768 together. Test repeated upserts by ID and distinct IDs for two products with identical text. Verify missing configuration, schema mismatches, and remote write failures are reported safely.
+- [ ] Confirm the live collection schema, indexes, and reserved scraper ID range in the hosted environment.
 
 Verification: 12 stubbed Zilliz and configuration cases passed. The REST adapter uses the existing pinned httpx dependency.
 
@@ -75,10 +76,13 @@ Verification: 47 publication and worker integration cases passed, including a tw
 
 Dependencies — 1–6. Scope — medium. Files — repository/embeddings.py, cli.py, backfill integration tests, and operations docs.
 
-- [ ] Implement bounded, restartable traversal using the same product reconciliation and queue as refresh. Test reruns, concurrent chain replacement, product removal, and changed inputs. Verify an unchanged ready product makes zero new provider or Zilliz calls.
-- [ ] Report eligible, pending, ready, skipped, failed, and superseded counts. Document the hosted pilot and measure product documents saved per minute and storage use before any bulk run.
+- [x] Implement bounded, restartable traversal using the same product reconciliation and queue as refresh. Test reruns, concurrent chain replacement, product removal, and changed inputs. Verify an unchanged ready product makes zero new provider or Zilliz calls.
+- [x] Report eligible, pending, ready, skipped, failed, and superseded counts. Document the hosted pilot.
+- [ ] Run the hosted pilot and record product documents saved per minute and Zilliz storage use before any bulk run.
 
 ### Checkpoint D
 
-- [ ] Run unit tests, integration tests with explicit TEST_DATABASE_URL, both Ruff checks, and the package build using the README commands. Keep temporary output under Temp/.
-- [ ] Record offline verification separately from hosted pilot results. Confirm the runbook covers resume and a price-only refresh.
+- [x] Run unit tests, integration tests with explicit TEST_DATABASE_URL, both Ruff checks, and the package build using the README commands. Keep temporary output under Temp/.
+- [x] Record offline verification separately from hosted pilot results. Confirm the runbook covers resume and a price-only refresh.
+
+Verification: 552 tests passed on Python 3.12, including 137 integration tests on disposable PostgreSQL with an explicit TEST_DATABASE_URL. Both Ruff checks and the sdist/wheel build passed. The NVIDIA_NIM_KEY update was also verified by rerunning all 415 unit tests and the package build.
