@@ -1,6 +1,7 @@
 """Israel-local schedule gate; database date claims remain authoritative."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from threading import Event
@@ -48,6 +49,7 @@ def run_scheduled(
     logger: Logger,
     now: datetime | None = None,
     cancelled: Event | None = None,
+    after_publication: Callable[[], int] | None = None,
 ) -> int:
     if not isinstance(execution_id, str) or not re.fullmatch(
         r"[0-9]{1,30}(?::[0-9]{1,10})?", execution_id
@@ -109,6 +111,7 @@ def run_scheduled(
             provider_factory=provider_factory,
             logger=logger,
             cancelled=cancelled,
+            after_publication=after_publication,
         )
     except (Exception, KeyboardInterrupt) as error:
         code = (

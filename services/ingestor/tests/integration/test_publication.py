@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from time import sleep
 from uuid import uuid4
 
+import httpx
 import psycopg
 import pytest
 
@@ -101,6 +102,7 @@ def snapshot(connection):
             "SELECT * FROM public.chains ORDER BY id",
             "SELECT * FROM public.refresh_run_chains ORDER BY run_id,chain_id",
             "SELECT * FROM public.chain_leases ORDER BY chain_id",
+            "SELECT * FROM public.product_embedding_revisions ORDER BY document_id",
         )
     )
 
@@ -360,3 +362,51 @@ def test_heartbeat_survives_a_publication_that_outlives_its_lock_timeout(publica
     )
     assert "lease.heartbeat_contended" in stream.getvalue()
     assert "lease.heartbeat_failed" not in stream.getvalue()
+
+
+def test_publication_reuses_unchanged_embeddings_and_retires_other_revisions(
+    publication_db, monkeypatch
+):
+    def forbid_remote_calls(*args, **kwargs):
+        pytest.fail("Publication must not call a remote embedding service")
+
+    monkeypatch.setattr(httpx.Client, "send", forbid_remote_calls)
+    db = publication_db
+    codes = ("changed", "blank", "price", "removed")
+    assert publish_collection(db, owner_for(db), collection(*codes))
+
+    def revisions():
+        return db.execute(
+            "SELECT item_code, document_id, fingerprint, is_current, status, attempts "
+            "FROM public.product_embedding_revisions ORDER BY document_id"
+        ).fetchall()
+
+    db.execute("UPDATE public.product_embedding_revisions SET status='ready', attempts=2")
+    before = {row[0]: row for row in revisions()}
+    assert set(before) == set(codes)
+    assert len({row[1] for row in before.values()}) == len(codes)
+    assert len({row[2] for row in before.values()}) == 1
+
+    refreshed = collection("changed", "blank", "price")
+    updates = {
+        "changed": {"item_name": "New name"},
+        "blank": {"item_name": "  "},
+        "price": {"item_price": "19.90"},
+    }
+    products = tuple(
+        replace(product, fields=product.fields | updates[product.item_code])
+        for product in refreshed.aggregation.products
+    )
+    refreshed = replace(refreshed, aggregation=replace(refreshed.aggregation, products=products))
+    assert publish_collection(db, owner_for(db), refreshed)
+
+    after = revisions()
+    current = {row[0]: row for row in after if row[3]}
+    assert set(current) == {"changed", "price"}
+    assert current["price"] == before["price"]
+    assert current["changed"][1] != before["changed"][1]
+    assert current["changed"][4:] == ("pending", 0)
+    assert {row[0] for row in after if not row[3]} == {"blank", "removed", "changed"}
+    assert db.execute(
+        "SELECT item_price FROM public.products WHERE item_code='price'"
+    ).fetchone() == ("19.90",)

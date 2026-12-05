@@ -370,3 +370,18 @@ copy their values only where the canonical manufacture_name/b_is_weighted/
 price_update_time value is NULL. Existing canonical values (including empty
 strings) win. Parser aliases use the same canonical names without transforming
 values. Original item_name, name_tokens and all other columns are unchanged.
+
+## Product embedding work
+
+Migration 007 stores product revisions, retries and leases in PostgreSQL.
+Consumers can resolve a vector document through `public.ready_product_embeddings`,
+which exposes the current ready document ID and its catalog product key.
+Product queries retain the existing row layout. The search role can read the
+mapping, and the ingestor role owns work updates.
+
+The scraper allocates positive INT64 document IDs from 2^52 through 2^53−1 so
+clients can represent every ID exactly. Before enabling writes, verify this
+range is reserved for this scraper in the existing Zilliz collection. Reverting
+the writer preserves the ID sequence. Rolling back migration 007 drops the
+queue, mapping and sequence, so coordinate any later reapply with the existing
+Zilliz documents under the collection's retention rules.

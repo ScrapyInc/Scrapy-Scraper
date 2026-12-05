@@ -141,3 +141,28 @@ Choose Supermarket refresh > Run workflow, keep mode=refresh and leave run_id
 empty. The runner creates/reserves the database run and immediately collects and
 publishes all enabled chains. The optional run_id is only for API-admitted runs.
 An overlapping active run fails admission safely; no operator UUID is needed.
+
+### Embedding drain
+
+The refresh workflow can drain committed embedding work after a catalog
+publication. Configure the embedding settings in the
+[configuration guide](configuration.md#embedding-services) and set the repository
+variable EMBEDDING_DRAIN_AFTER_REFRESH to 1 after the collection and ID range are
+verified. Store NVIDIA_NIM_KEY, ZILLIZ_URI, and ZILLIZ_TOKEN as Actions secrets.
+Set ZILLIZ_COLLECTION and any EMBEDDING_BATCH_SIZE override as repository
+variables or secrets. If both are set, the variable takes precedence. A failed
+drain is reported in embedding events and the catalog refresh keeps its own
+outcome.
+
+Dispatch the workflow in embeddings-drain mode to retry due work, or run
+python -m ingestor.cli embeddings-drain locally with the same environment.
+The command claims at most 128 jobs by default, accepts --limit from 1 to 1000,
+and checks a 60-second time budget between calls. In-flight calls are bounded
+by request timeouts. Publication remains subject to its 45-minute deadline.
+The workflow allows two additional minutes for the drain.
+
+An expired lease makes a job claimable again. The same document ID is reused
+after an ambiguous upsert or a crash before the ready update. Transient service
+failures defer the affected claims with exponential backoff and jitter. The
+drain stops on authentication or schema errors. Resolve the reported problem
+and resume once the pending work is due.

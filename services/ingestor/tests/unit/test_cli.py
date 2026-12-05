@@ -114,3 +114,66 @@ def test_scheduled_dispatches_with_execution_context_and_shared_factories(monkey
         == 1
     )
     assert calls == ["12345:1"]
+
+
+def test_embeddings_drain_dispatches_with_bootstrapped_configuration(monkeypatch):
+    from ingestor import cli
+
+    calls = []
+
+    def drain(connect, env, batch_size, logger, *, limit):
+        calls.append((connect, env, batch_size, limit))
+        return 1
+
+    monkeypatch.setattr(cli, "run_embedding_drain", drain)
+    env = {"DATABASE_URL": "postgresql://user@db.test/test", "EMBEDDING_BATCH_SIZE": "8"}
+    assert (
+        cli.main(["embeddings-drain", "--limit", "12"], env=env, connection_factory=object()) == 1
+    )
+    assert len(calls) == 1
+    assert calls[0][1:] == (env, 8, 12)
+
+
+def test_after_refresh_drain_is_opt_in(monkeypatch):
+    from ingestor import cli
+
+    callbacks = []
+
+    def manual(run_id, **options):
+        callbacks.append(options.get("after_publication"))
+        return 0
+
+    monkeypatch.setattr(cli, "run_manual", manual)
+    env = {"DATABASE_URL": "postgresql://user@db.test/test", "GITHUB_RUN_ID": "1234"}
+    assert cli.main(["refresh"], env=env, connection_factory=object()) == 0
+    assert (
+        cli.main(
+            ["refresh"],
+            env=env | {"EMBEDDING_DRAIN_AFTER_REFRESH": "1"},
+            connection_factory=object(),
+        )
+        == 0
+    )
+    assert callbacks[0] is None
+    assert callable(callbacks[1])
+
+
+def test_backfill_dispatches_without_remote_credentials(monkeypatch):
+    from ingestor import cli
+
+    calls = []
+
+    def backfill(connect, logger, *, pages, page_size, restart):
+        calls.append((pages, page_size, restart))
+        return 0
+
+    monkeypatch.setattr(cli, "run_embedding_backfill", backfill)
+    assert (
+        cli.main(
+            ["embeddings-backfill", "--pages", "2", "--page-size", "10", "--restart"],
+            env={"DATABASE_URL": "postgresql://user@db.test/test"},
+            connection_factory=object(),
+        )
+        == 0
+    )
+    assert calls == [(2, 10, True)]

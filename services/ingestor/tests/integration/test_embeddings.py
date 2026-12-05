@@ -1,0 +1,172 @@
+from pathlib import Path
+
+import psycopg
+import pytest
+from psycopg.errors import InsufficientPrivilege
+
+from ingestor.repository.admission import admit_run
+from ingestor.repository.embeddings import claim_due, enroll_pilot, reconcile
+from ingestor.repository.migrate import apply_migrations, load_migrations, rollback_migration
+
+ROOT = Path(__file__).resolve().parents[4]
+
+
+def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
+    db = migration_db
+    apply_migrations(db, load_migrations(ROOT))
+    run = admit_run(db, ("victory",))
+    db.execute(
+        "INSERT INTO public.products (chain_id,item_code,item_name,sample_count,run_id) "
+        "VALUES ('victory','01','Milk',1,%s)",
+        (run.id,),
+    )
+    with pytest.raises(ValueError, match="COHORT_UNAVAILABLE"):
+        enroll_pilot(db)
+    db.execute(
+        "INSERT INTO public.products (chain_id,item_code,item_name,sample_count,run_id) "
+        "VALUES ('victory','02',' Milk ',1,%s),('victory','03',' ',1,%s)",
+        (run.id, run.id),
+    )
+    cohort, pair = enroll_pilot(db)
+    assert len(cohort) == 2
+    assert set(cohort) == set(pair)
+    with pytest.raises(ValueError, match="QUEUE_NOT_EMPTY"):
+        enroll_pilot(db)
+    with db.transaction():
+        reconcile(db, "victory", {"04": "Bread"})
+    jobs = claim_due(db, 64, document_ids=cohort)
+    assert {job.document_id for job in jobs} == set(cohort)
+    assert [job.passage for job in jobs] == ["Milk", "Milk"]
+    assert [job.passage for job in claim_due(db, 64)] == ["Bread"]
+
+
+def test_product_revisions_and_migration_preserve_catalog_contract(migration_db):
+    db = migration_db
+    migrations = load_migrations(ROOT)[:7]
+    apply_migrations(db, migrations[:-1])
+    run = admit_run(db, ("victory", "rami-levy"))
+    db.execute(
+        "INSERT INTO public.products (chain_id,item_code,item_name,item_price,sample_count,run_id) "
+        "VALUES ('victory','001','Milk','10',1,%s),('rami-levy','001','Milk','11',1,%s)",
+        (run.id, run.id),
+    )
+
+    def catalog():
+        cursor = db.execute("SELECT * FROM public.products ORDER BY chain_id")
+        return tuple(column.name for column in cursor.description), cursor.fetchall()
+
+    original = catalog()
+    assert apply_migrations(db, migrations) == ("007",)
+    assert catalog() == original
+
+    with db.transaction():
+        db.execute("SET LOCAL ROLE supermarket_ingestor")
+        reconcile(db, "victory", {"001": "Milk"})
+        reconcile(db, "rami-levy", {"001": "Milk"})
+        db.execute("UPDATE public.product_embedding_revisions SET status='ready'")
+
+    with db.transaction():
+        db.execute("SET LOCAL ROLE supermarket_search")
+        first, second = db.execute(
+            "SELECT document_id, chain_id, item_code FROM public.ready_product_embeddings "
+            "ORDER BY chain_id"
+        ).fetchall()
+        assert first[1:] == ("rami-levy", "001")
+        assert second[1:] == ("victory", "001")
+        assert first[0] != second[0]
+        with (
+            pytest.raises(InsufficientPrivilege),
+            db.transaction(),
+        ):
+            db.execute("SELECT passage FROM public.product_embedding_revisions")
+
+    with db.transaction():
+        reconcile(db, "victory", {"001": "Milk"})
+        assert db.execute("SELECT count(*) FROM public.product_embedding_revisions").fetchone() == (
+            2,
+        )
+        reconcile(db, "victory", {"001": "Whole milk"})
+
+    assert db.execute("SELECT * FROM public.ready_product_embeddings").fetchall() == [first]
+    revisions = db.execute(
+        "SELECT document_id, is_current, status FROM public.product_embedding_revisions "
+        "WHERE chain_id='victory' ORDER BY document_id"
+    ).fetchall()
+    old, new = revisions
+    assert old == (second[0], False, "ready")
+    assert new[0] not in (first[0], second[0])
+    assert new[1:] == (True, "pending")
+    rollback_migration(db, migrations, version="007")
+    assert db.execute("SELECT to_regclass('public.ready_product_embeddings')").fetchone() == (None,)
+    assert db.execute("SELECT to_regclass('public.product_embedding_revisions')").fetchone() == (
+        None,
+    )
+    assert catalog() == original
+
+
+def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_db):
+    import httpx
+
+    from ingestor.embeddings.client import NvidiaEmbedder
+    from ingestor.embeddings.vector_store import ZillizVectorStore
+    from ingestor.embeddings.worker import drain
+    from ingestor.repository.embeddings import BackfillPage, backfill_page, queue_counts
+
+    db = migration_db
+    migrations = load_migrations(ROOT)
+    apply_migrations(db, migrations)
+    run = admit_run(db, ("victory", "rami-levy"))
+    db.execute(
+        "INSERT INTO public.products (chain_id,item_code,item_name,quantity,unit_qty,"
+        "sample_count,run_id) VALUES "
+        "('rami-levy','001','Milk','01.50','L',1,%s),"
+        "('victory','002','   ','1','L',1,%s),"
+        "('victory','003','Milk','01.50','L',1,%s)",
+        (run.id, run.id, run.id),
+    )
+
+    with db.transaction():
+        db.execute(
+            "CREATE FUNCTION public.block_cursor() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'fixture cursor failure'; END $$"
+        )
+        db.execute(
+            "CREATE TRIGGER block_cursor BEFORE UPDATE ON public.product_embedding_backfill "
+            "FOR EACH ROW EXECUTE FUNCTION public.block_cursor()"
+        )
+    with pytest.raises(psycopg.errors.RaiseException, match="fixture cursor failure"):
+        backfill_page(db, 1)
+    assert queue_counts(db)["pending"] == 0
+    db.execute("DROP TRIGGER block_cursor ON public.product_embedding_backfill")
+
+    with psycopg.connect(db.info.dsn, autocommit=True) as first:
+        first.execute("SET ROLE supermarket_ingestor")
+        assert backfill_page(first, 1) == BackfillPage(1, 1, 1)
+
+    with psycopg.connect(db.info.dsn, autocommit=True) as resumed:
+        resumed.execute("SET ROLE supermarket_ingestor")
+        assert backfill_page(resumed, 1) == BackfillPage(1, 0, 0)
+        assert backfill_page(resumed, 1) == BackfillPage(1, 1, 1)
+        assert backfill_page(resumed, 1).complete
+        assert backfill_page(resumed, 1).complete
+        resumed.execute("UPDATE public.product_embedding_revisions SET status='ready'")
+        assert queue_counts(resumed) == {"pending": 0, "ready": 2, "failed": 0, "superseded": 0}
+        assert backfill_page(resumed, 3, restart=True) == BackfillPage(1, 1, 0)
+        assert backfill_page(resumed, 3) == BackfillPage(2, 1, 0)
+
+        def forbid_remote_calls(_):
+            pytest.fail("Unchanged ready products must not make remote calls")
+
+        with httpx.Client(transport=httpx.MockTransport(forbid_remote_calls)) as http:
+            result = drain(
+                resumed,
+                NvidiaEmbedder(http, "stub"),
+                ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
+                batch_size=16,
+            )
+        assert result.claimed == 0
+    rollback_migration(db, migrations, version="008")
+    assert db.execute("SELECT to_regclass('public.product_embedding_backfill')").fetchone() == (
+        None,
+    )
+    assert queue_counts(db)["ready"] == 2

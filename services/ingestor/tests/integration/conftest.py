@@ -9,6 +9,8 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 
+from ingestor.repository.migrate import load_migrations
+
 ROOT = Path(__file__).resolve().parents[4]
 
 
@@ -35,19 +37,8 @@ def unmigrated_db(db_url):
 
 @pytest.fixture
 def db(unmigrated_db):
-    unmigrated_db.execute((ROOT / "db/migrations/001_ingestion.sql").read_text(encoding="utf-8"))
-    unmigrated_db.execute(
-        (ROOT / "db/migrations/002_public_schema.sql").read_text(encoding="utf-8")
-    )
-    unmigrated_db.execute(
-        (ROOT / "db/migrations/003_xml_item_fields.sql").read_text(encoding="utf-8")
-    )
-    unmigrated_db.execute(
-        (ROOT / "db/migrations/004_restore_search_tokens.sql").read_text(encoding="utf-8")
-    )
-    unmigrated_db.execute(
-        (ROOT / "db/migrations/005_remove_duplicate_xml_columns.sql").read_text(encoding="utf-8")
-    )
+    for migration in load_migrations(ROOT):
+        unmigrated_db.execute(migration.forward, prepare=False)
     return unmigrated_db
 
 

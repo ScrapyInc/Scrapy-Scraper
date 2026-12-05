@@ -50,3 +50,24 @@ worker. Session pooling preserves each client session needed by the worker.
 TLS certificate and hostname verification remain enabled.
 
 Source: https://supabase.com/docs/guides/database/connecting-to-postgres
+
+## Embedding services
+
+Catalog publication registers embedding work in PostgreSQL. A drain requires
+the existing Zilliz collection and credentials for NVIDIA NIM and Zilliz
+Cloud. Set these variables through the scraper environment bootstrap or through
+the launching process. The examples below use placeholders.
+
+| Variable | Value |
+|---|---|
+| NVIDIA_NIM_KEY | NVIDIA NIM API key |
+| EMBEDDING_BATCH_SIZE | Positive input count per call. Default 16 |
+| ZILLIZ_URI | HTTPS cluster endpoint such as https://cluster.example.invalid |
+| ZILLIZ_TOKEN | Zilliz API key or username and password joined by a colon |
+| ZILLIZ_COLLECTION | Existing collection name such as products |
+
+The adapter uses the pinned HTTP client already installed by the ingestor.
+It checks explicit INT64 IDs and both vector fields and their AUTOINDEX/COSINE
+indexes before upserting. The cluster credential needs collection and index
+description privileges and permission to upsert entities. See
+[the database guide](database.md#product-embedding-work) for the ID allocation.

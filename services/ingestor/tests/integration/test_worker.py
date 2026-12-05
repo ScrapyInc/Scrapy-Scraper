@@ -1,18 +1,24 @@
 import gzip
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from random import Random
 from threading import Event
 
+import httpx
 import psycopg
 import pytest
 
 from ingestor.cli import main
 from ingestor.config import load_settings
+from ingestor.embeddings.client import NvidiaEmbedder
+from ingestor.embeddings.vector_store import ZillizVectorStore
+from ingestor.embeddings.worker import drain
 from ingestor.logging import create_logger
 from ingestor.providers.stream import SourceError
 from ingestor.providers.types import Branch, BranchIdentity, BranchKind, FileKind, PublishedFile
 from ingestor.repository.admission import admit_run
+from ingestor.repository.embeddings import claim_due, finish_claim, reconcile
 from ingestor.repository.migrate import apply_migrations, load_migrations
 from ingestor.repository.recovery import get_run_status
 from ingestor.runs.worker import run_worker
@@ -403,3 +409,278 @@ def test_default_cli_connection_factory_uses_database_url_for_real_worker(harnes
         == 0
     )
     assert get_run_status(db, run.id).status == "SUCCEEDED"
+
+
+class EmbeddingServices:
+    def __init__(self, db, failure=None):
+        self.db = db
+        self.failure = failure
+        self.batches = []
+        self.rows = {}
+        self.writes = []
+        self.before_write = None
+
+    def __call__(self, request):
+        assert self.db.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+        assert self.db.execute("SELECT count(*) FROM public.chain_leases").fetchone() == (0,)
+        body = json.loads(request.content)
+        path = request.url.path
+        if path == "/v1/embeddings":
+            self.batches.append(body["input"])
+            if self.failure == "nvidia":
+                return httpx.Response(429, headers={"Retry-After": "20"})
+            if self.failure == "input" and (
+                len(body["input"]) > 1 or "Invalid" in body["input"][0]
+            ):
+                return httpx.Response(413)
+            data = [{"index": i, "embedding": [1.0] * 2048} for i, _ in enumerate(body["input"])]
+            return httpx.Response(200, json={"data": data})
+        if path.endswith("/collections/describe"):
+            data = {
+                "autoId": False,
+                "fields": [
+                    {"name": "primary_key", "type": "Int64", "autoId": False, "primaryKey": True},
+                    *[
+                        {
+                            "name": name,
+                            "type": "FloatVector",
+                            "params": [{"key": "dim", "value": dimension}],
+                        }
+                        for name, dimension in (("vector2048", "2048"), ("vector768", "768"))
+                    ],
+                ],
+                "indexes": [
+                    {"fieldName": name, "indexName": name} for name in ("vector2048", "vector768")
+                ],
+            }
+        elif path.endswith("/indexes/describe"):
+            data = [
+                {"fieldName": body["indexName"], "indexType": "AUTOINDEX", "metricType": "COSINE"}
+            ]
+        else:
+            assert path.endswith("/entities/upsert")
+            (row,) = body["data"]
+            document = row["primary_key"]
+            if self.before_write is not None:
+                self.before_write()
+            self.writes.append(document)
+            self.rows[document] = row
+            if self.failure == "zilliz":
+                raise httpx.ReadTimeout("fixture: write committed before response")
+            data = {"upsertCount": 1, "upsertIds": [str(document)]}
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    def drain(self, *, limit=16):
+        with httpx.Client(transport=httpx.MockTransport(self)) as http:
+            return drain(
+                self.db,
+                NvidiaEmbedder(http, "stub"),
+                ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
+                batch_size=16,
+                limit=limit,
+            )
+
+
+@pytest.mark.parametrize("failure", [None, "nvidia", "zilliz"])
+def test_embeddings_after_publication_and_resume_follow_same_document_ids(harness, failure):
+    db, _, connections = harness
+    services = EmbeddingServices(db, failure)
+    run = admit_run(db, ("victory", "osher-ad"))
+    results = []
+
+    def after_publication():
+        assert all(connection.closed for connection in connections)
+        results.append(services.drain())
+        return 0
+
+    code, _ = execute(
+        harness,
+        run.id,
+        lambda chain, *_: FixtureProvider(chain),
+        after_publication=after_publication,
+    )
+    assert code == 0
+    (initial,) = results
+    assert initial.claimed == 2
+    assert len(services.batches[0]) == 2
+    assert len(set(services.batches[0])) == 1
+    assert db.execute("SELECT count(*) FROM public.products").fetchone() == (2,)
+
+    if failure:
+        assert initial.retry == 2
+        assert initial.stopped_for in {"NVIDIA_UNAVAILABLE", "ZILLIZ_UNAVAILABLE"}
+        if failure == "nvidia":
+            assert db.execute(
+                "SELECT bool_and(next_attempt_at > now() + interval '15 seconds') "
+                "FROM public.product_embedding_revisions"
+            ).fetchone() == (True,)
+        assert services.drain().claimed == 0
+        db.execute("UPDATE public.product_embedding_revisions SET next_attempt_at=now()")
+        services.failure = None
+        assert services.drain().ready == 2
+    else:
+        assert initial.ready == 2
+
+    ready = db.execute("SELECT document_id FROM public.ready_product_embeddings").fetchall()
+    assert {row[0] for row in ready} == services.rows.keys()
+    assert len(ready) == 2
+    for row in services.rows.values():
+        assert len(row["vector2048"]) == 2048
+        assert len(row["vector768"]) == 768
+    if failure == "zilliz":
+        assert services.writes.count(services.writes[0]) == 2
+
+
+def test_embedded_input_is_split_and_only_bad_passage_fails(harness):
+    db, _, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"1": "Valid one", "2": "Invalid", "3": "Valid two"})
+    services = EmbeddingServices(db, "input")
+    result = services.drain()
+    assert result.ready == 2 and result.failed == 1
+    assert db.execute(
+        "SELECT item_code FROM public.product_embedding_revisions WHERE status='failed'"
+    ).fetchall() == [("2",)]
+
+
+def test_claim_skip_locked_expiry_and_lease_token_fencing(harness):
+    db, connect, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"1": "First", "2": "Second"})
+    with connect() as worker:
+        with db.transaction():
+            (first_id,) = db.execute(
+                "SELECT document_id FROM public.product_embedding_revisions "
+                "WHERE item_code='1' FOR UPDATE"
+            ).fetchone()
+            (second,) = claim_due(worker, 2)
+            assert second.document_id != first_id
+        (expired,) = claim_due(db, 2, lease_seconds=0)
+        (replacement,) = claim_due(worker, 2)
+        assert expired.document_id == replacement.document_id == first_id
+        assert expired.token != replacement.token
+        assert not finish_claim(db, expired, status="ready")
+        assert not finish_claim(db, expired, status="pending", delay_seconds=5)
+        assert finish_claim(worker, replacement, status="ready")
+        assert finish_claim(worker, second, status="ready")
+
+
+def test_late_upsert_cannot_replace_the_new_revision(harness):
+    db, connect, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"001": "Before"})
+    services = EmbeddingServices(db)
+
+    def replace_during_upsert():
+        services.before_write = None
+        with connect() as other:
+            with other.transaction():
+                reconcile(other, "victory", {"001": "After"})
+            newer = EmbeddingServices(other)
+            newer.rows = services.rows
+            assert newer.drain().ready == 1
+
+    services.before_write = replace_during_upsert
+    result = services.drain(limit=1)
+    assert result.stale == 1
+    old, new = db.execute(
+        "SELECT document_id, is_current, status FROM public.product_embedding_revisions "
+        "ORDER BY document_id"
+    ).fetchall()
+    assert old[1:] == (False, "pending")
+    assert new[1:] == (True, "ready")
+    assert old[0] != new[0] and {old[0], new[0]} == services.rows.keys()
+
+
+def test_restart_after_acknowledged_upsert_before_database_completion(harness, monkeypatch):
+    from ingestor.embeddings import worker
+
+    db, _, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"001": "Before crash"})
+    services = EmbeddingServices(db)
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("fixture: process stopped before the ready update")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "finish_claim", interrupted)
+        with pytest.raises(RuntimeError, match="fixture: process stopped"):
+            services.drain()
+    assert len(services.rows) == 1
+    assert services.drain().claimed == 0
+    db.execute("UPDATE public.product_embedding_revisions SET lease_expires_at=now()")
+    assert services.drain().ready == 1
+    assert len(services.rows) == 1 and len(services.writes) == 2
+    assert services.writes[0] == services.writes[1]
+
+
+def test_failed_post_publication_callback_leaves_refresh_successful(harness):
+    db, _, _ = harness
+    run = admit_run(db, ("victory",))
+
+    def failed():
+        raise RuntimeError("private remote details")
+
+    code, capture = execute(
+        harness,
+        run.id,
+        lambda chain, *_: FixtureProvider(chain),
+        after_publication=failed,
+    )
+    assert code == 0
+    assert get_run_status(db, run.id).status == "SUCCEEDED"
+    assert "embeddings.drain_failed" in str(capture.records)
+    assert "private remote details" not in str(capture.records)
+
+
+def test_backfill_waits_for_concurrent_publication_and_reads_the_new_catalog(harness, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ingestor.repository import embeddings, publication
+
+    db, _, _ = harness
+    initial = admit_run(db, ("victory",))
+    code, _ = execute(harness, initial.id, lambda chain, *_: FixtureProvider(chain))
+    assert code == 0
+    with db.transaction():
+        db.execute("UPDATE public.products SET item_name='Old description' WHERE item_code='007'")
+        db.execute(
+            "INSERT INTO public.products(chain_id,item_code,item_name,sample_count,run_id) "
+            "VALUES ('victory','000','Removed',1,%s)",
+            (initial.id,),
+        )
+        reconcile(db, "victory", {"007": "Old description", "000": "Removed"})
+    run = admit_run(db, ("victory",))
+    publication_locked = Event()
+    backfill_started = Event()
+    lock = embeddings.lock_catalog
+
+    def hold_publication(connection, chain):
+        lock(connection, chain)
+        publication_locked.set()
+        assert backfill_started.wait(4)
+
+    def track_backfill(connection, chain):
+        if chain == "victory":
+            backfill_started.set()
+        lock(connection, chain)
+
+    monkeypatch.setattr(publication, "lock_catalog", hold_publication)
+    monkeypatch.setattr(embeddings, "lock_catalog", track_backfill)
+
+    def do_backfill():
+        with psycopg.connect(db.info.dsn, autocommit=True) as connection:
+            connection.execute("SET ROLE supermarket_ingestor")
+            return embeddings.backfill_page(connection, 10)
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        catalog = threads.submit(execute, harness, run.id, lambda chain, *_: FixtureProvider(chain))
+        assert publication_locked.wait(4)
+        backfill = threads.submit(do_backfill)
+        assert backfill.result().registered == 0
+        assert catalog.result()[0] == 0
+
+    assert db.execute(
+        "SELECT item_code,passage FROM public.product_embedding_revisions WHERE is_current"
+    ).fetchall() == [("007", "Private fixture product\n60 ml")]
