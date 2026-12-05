@@ -24,6 +24,7 @@ def test_manual_admits_all_enabled_chains_then_uses_regular_worker(monkeypatch):
         calls.append("worker")
         return 0
 
+    monkeypatch.setattr(manual, "available_refresh_chains", lambda _, chains, **kw: chains)
     monkeypatch.setattr(manual, "admit_run", admit)
     monkeypatch.setattr(manual, "run_worker", worker)
     assert (
@@ -47,6 +48,7 @@ def test_admission_conflict_does_not_start_worker(monkeypatch, capsys):
     def conflict(*_):
         raise AdmissionError("CHAIN_BUSY")
 
+    monkeypatch.setattr(manual, "available_refresh_chains", lambda _, chains, **kw: chains)
     monkeypatch.setattr(manual, "admit_run", conflict)
     assert (
         manual.run_manual(
