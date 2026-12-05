@@ -50,8 +50,10 @@ Verification: 14 stubbed client and configuration cases passed, including 33-inp
 
 Dependencies — 2 and 4. Scope — medium. Files — config.py, embeddings/vector_store.py, dependency manifest, vector store tests, and configuration docs.
 
-- [ ] Resolve ZILLIZ_URI, ZILLIZ_TOKEN, and ZILLIZ_COLLECTION through the scraper bootstrap. Verify explicit INT64 IDs and both expected vector fields in the existing collection.
-- [ ] Verify that an upsert sends primary_key, vector2048, and vector768 together. Test repeated upserts by ID and distinct IDs for two products with identical text. Verify missing configuration, schema mismatches, and remote write failures are reported safely.
+- [x] Resolve ZILLIZ_URI, ZILLIZ_TOKEN, and ZILLIZ_COLLECTION through the scraper bootstrap. Verify explicit INT64 IDs and both expected vector fields in the existing collection.
+- [x] Verify that an upsert sends primary_key, vector2048, and vector768 together. Test repeated upserts by ID and distinct IDs for two products with identical text. Verify missing configuration, schema mismatches, and remote write failures are reported safely.
+
+Verification: 12 stubbed Zilliz and configuration cases passed. The REST adapter uses the existing pinned httpx dependency.
 
 ## 6. Drain and resume committed work
 

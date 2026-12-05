@@ -96,3 +96,40 @@ def load_settings(
         app_version=env.get("APP_VERSION") or env.get("GITHUB_SHA") or "unknown",
         embedding_batch_size=_positive(env, "EMBEDDING_BATCH_SIZE", 16),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingServiceSettings:
+    nvidia_api_key: str = field(repr=False)
+    zilliz_uri: str = field(repr=False)
+    zilliz_token: str = field(repr=False)
+    zilliz_collection: str
+
+
+def load_embedding_service_settings(env: Mapping[str, str]) -> EmbeddingServiceSettings:
+    def required(name: str) -> str:
+        value = env.get(name, "").strip()
+        if not value:
+            raise ConfigurationError(f"{name} is required")
+        return value
+
+    nvidia_key = required("NVIDIA_API_KEY")
+    zilliz_uri = required("ZILLIZ_URI")
+    try:
+        parsed = urlsplit(zilliz_uri)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in ("", "/")
+            or any(char.isspace() for char in zilliz_uri)
+        ):
+            raise ValueError
+        _ = parsed.port
+    except ValueError:
+        raise ConfigurationError("ZILLIZ_URI must be an HTTPS cluster endpoint") from None
+    return EmbeddingServiceSettings(
+        nvidia_key, zilliz_uri.rstrip("/"), required("ZILLIZ_TOKEN"), required("ZILLIZ_COLLECTION")
+    )
