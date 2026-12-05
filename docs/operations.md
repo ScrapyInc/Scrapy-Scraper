@@ -169,7 +169,7 @@ metadata, and superseded rows. Record measurements in the
 [pilot evidence](pilot-results.md#embedding-ingestion) before authorizing bulk
 draining.
 
-Use the [Zilliz cluster storage metric](https://docs.zilliz.com/docs/prometheus-monitoring)
-for physical storage if available. Collection stats expose entity count. If
-other collections share the cluster, record whether their writes could affect
-the storage delta.
+Use the [Zilliz cluster storage metric](https://docs.zilliz.com/docs/metrics-alerts-reference)
+for physical storage. Use a strong count query for entity counts because
+collection statistics may lag. If other collections share the cluster, record
+whether their writes could affect the storage delta.

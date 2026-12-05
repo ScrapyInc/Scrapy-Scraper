@@ -74,17 +74,25 @@ out of 125,257 current products. The two float32 vectors would total about
 1.41 GB of raw payload for that snapshot. The hosted storage measurement
 will also include indexes, metadata and any superseded documents.
 
-The hosted pilot remains pending. Record the observed values from the
-[embedding runbook](operations.md#hosted-pilot) here before a bulk run.
+The [hosted workflow](https://github.com/ScrapyInc/Scrapy-Scraper/actions/runs/47546749248)
+passed on 2026-12-05. It enrolled 64 products and claimed only those document
+IDs. [Hosted CI](https://github.com/ScrapyInc/Scrapy-Scraper/actions/runs/47546740816)
+also passed all 553 tests and built the distribution.
 
 | Hosted pilot measure | Observed |
 |---|---|
-| Eligible products selected | Pending |
-| Distinct ready documents and elapsed time | Pending |
-| Ready documents per minute | Pending |
-| Retry and permanent failure counts | Pending |
-| Duplicate-passage products have separate ready IDs | Pending |
-| Zilliz storage and row count before and after | Pending |
-| Superseded document count | Pending |
+| Eligible products selected | 64 |
+| Distinct ready documents and elapsed time | 64 in 72.01 seconds |
+| Ready documents per minute | 53.33 |
+| Retry and permanent failure counts | 0 retries, 0 permanent failures |
+| Duplicate-passage products have separate ready IDs | Both IDs resolved to separate products. Strong reads returned both vector dimensions for each document. |
+| Zilliz entity count | 0 before, 64 afterward via a strong query over the reserved ID range. Collection stats still reported 0 immediately after the run. |
+| Zilliz physical storage | The cluster's `STORAGE_USE` metric reported 0 GB before and after this sample. A physical storage delta attributable to the pilot remains unverified. |
+| Raw float32 vector payload | 720,896 bytes for 64 products |
+| Superseded document count | 0 |
 | Eligible catalog count at preflight | 125,257 |
-| Full-run duration and measured storage estimate | Pending |
+| Full-run duration | About 39.1 hours at the observed drain rate, excluding backfill enrollment and any interruptions. |
+| Full-run raw float32 vector payload | 1,410,894,848 bytes (about 1.41 GB). |
+
+The storage estimate excludes indexes, metadata, and superseded rows. Keep the
+attributable physical storage measurement open before a bulk run.

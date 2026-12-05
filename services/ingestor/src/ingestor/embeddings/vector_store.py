@@ -110,10 +110,14 @@ class ZillizVectorStore:
             raise RemoteError("ZILLIZ_UPSERT_UNCONFIRMED")
 
     def row_count(self) -> int:
-        data = self._request("collections/get_stats")
-        if not isinstance(data, dict) or type(data.get("rowCount")) is not int:
+        data = _objects(
+            self._request(
+                "entities/query", filter="", outputFields=["count(*)"], consistencyLevel="Strong"
+            )
+        )
+        if len(data) != 1 or type(data[0].get("count(*)")) is not int:
             raise RemoteError("ZILLIZ_RESPONSE_INVALID")
-        return data["rowCount"]
+        return data[0]["count(*)"]
 
     def verify_documents(self, ids: tuple[int, int]) -> bool:
         data = _objects(

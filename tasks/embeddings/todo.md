@@ -81,7 +81,8 @@ Dependencies — 1–6. Scope — medium. Files — repository/embeddings.py, cl
 
 - [x] Implement bounded, restartable traversal using the same product reconciliation and queue as refresh. Test reruns, concurrent chain replacement, product removal, and changed inputs. Verify an unchanged ready product makes zero new provider or Zilliz calls.
 - [x] Report eligible, pending, ready, skipped, failed, and superseded counts. Document the hosted pilot.
-- [ ] Run the hosted pilot and record product documents saved per minute and Zilliz storage use before any bulk run.
+- [x] Run the hosted pilot and record product documents saved per minute.
+- [ ] Record attributable Zilliz physical storage use before any bulk run.
 
 ### Checkpoint D
 

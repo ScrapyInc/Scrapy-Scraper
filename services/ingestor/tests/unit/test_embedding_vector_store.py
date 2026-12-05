@@ -59,6 +59,17 @@ class CollectionStub:
                     "metricType": self.metric,
                 }
             ]
+        elif route == "entities/query":
+            assert payload == {
+                "filter": "",
+                "outputFields": ["count(*)"],
+                "consistencyLevel": "Strong",
+            }
+            data = [{"count(*)": len(self.rows)}]
+        elif route == "entities/get":
+            assert payload["consistencyLevel"] == "Strong"
+            assert set(payload["outputFields"]) == {"primary_key", "vector2048", "vector768"}
+            data = [self.rows[key] for key in payload["id"] if key in self.rows]
         elif self.write_error:
             return httpx.Response(
                 200, json={"code": self.write_error, "message": "private payload"}
@@ -100,6 +111,18 @@ def test_upsert_has_both_vectors_and_reuses_the_document_id(stub_store):
             "vector2048": list(vectors.full),
             "vector768": list(vectors.short),
         }
+
+
+def test_pilot_verifies_count_and_both_dimensions_with_strong_reads(stub_store):
+    _, store = stub_store
+    store.validate_schema()
+    assert store.row_count() == 0
+    ids = (2**52, 2**52 + 1)
+    for document_id in ids:
+        store.upsert(document_id, Vectors((1.0,) * 2048, (0.5,) * 768))
+    assert store.row_count() == 2
+    assert store.verify_documents(ids)
+    assert not store.verify_documents((ids[0], ids[1] + 1))
 
 
 @pytest.mark.parametrize(

@@ -71,7 +71,7 @@ def main() -> int:
                 superseded_count=superseded,
                 elapsed_seconds=round(elapsed, 2),
                 ready_per_minute=round(60 * len(ready) / elapsed, 2),
-                raw_vector_bytes=4 * (CONTRACT.dimensions + CONTRACT.short_dimensions) * len(ready),
+                vector_bytes=4 * (CONTRACT.dimensions + CONTRACT.short_dimensions) * len(ready),
                 error_code=result.stopped_for,
             )
             both_vectors_verified = ready.issuperset(pair) and store.verify_documents(pair)
