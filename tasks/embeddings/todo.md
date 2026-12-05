@@ -28,8 +28,10 @@ Verification: 23 text, migration, and work-state tests passed on disposable Post
 
 Dependencies — 1–2. Scope — medium. Files — repository/publication.py, repository/embeddings.py, and tests/integration/test_publication.py.
 
-- [ ] Reconcile product work and current mappings in the fenced catalog transaction. Preserve work state across unchanged refreshes and clear mappings on removal or ineligibility.
-- [ ] Test rollback, a price-only refresh, changed and blank text, product removal, and two products with identical input. Verify separate work for those products and zero remote calls inside publication.
+- [x] Reconcile product work and current mappings in the fenced catalog transaction. Preserve work state across unchanged refreshes and clear mappings on removal or ineligibility.
+- [x] Test rollback, a price-only refresh, changed and blank text, product removal, and two products with identical input. Verify separate work for those products and zero remote calls inside publication.
+
+Verification: 39 publication and refresh-worker integration tests passed. Covered price-only reuse, text changes, ineligibility, removals, separate IDs for identical inputs, and transaction rollback.
 
 ## 4. Implement NVIDIA batch embedding
 

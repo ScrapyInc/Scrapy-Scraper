@@ -10,11 +10,13 @@ from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
 from ..collection import ChainCollection
+from ..embeddings.text import embedding_text
 from ..logging.types import Logger
 from ..normalization import tokenize
 from ..runs.ownership import OwnershipError, RunOwnership
 from ..xml_items import XML_COLUMNS, XmlProduct
 from .admission import _timeouts
+from .embeddings import lock_catalog, reconcile, retire_removed
 
 _INSERT_COLUMNS = (
     "chain_id",
@@ -83,6 +85,7 @@ def _prepare(collection: ChainCollection):
     if result.products and not _aware(result.source_updated_at):
         raise PublicationError("INVALID_PUBLICATION")
     rows = []
+    passages = {}
     for product in result.products:
         if (
             not isinstance(product, XmlProduct)
@@ -98,6 +101,7 @@ def _prepare(collection: ChainCollection):
             or not product.item_code
         ):
             raise PublicationError("INVALID_PUBLICATION")
+        passages[product.item_code] = embedding_text(product.fields)
         rows.append(
             (
                 product.chain_id,
@@ -108,7 +112,7 @@ def _prepare(collection: ChainCollection):
                 list(tokenize(product.fields.get("item_name", ""))),
             )
         )
-    return rows, Jsonb(sampled)
+    return rows, passages, Jsonb(sampled)
 
 
 def _check_lease(connection, owner, chain_id, started_at):
@@ -216,7 +220,7 @@ def publish_collection(
             or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", failure_code)
         ):
             raise PublicationError("INVALID_FAILURE_CODE")
-        rows, sampled = _prepare(collection)
+        rows, passages, sampled = _prepare(collection)
         with connection.transaction():
             _timeouts(connection)
             run_started_at, now = _lock_chain(connection, owner, result.chain_id)
@@ -224,11 +228,14 @@ def publish_collection(
                 connection, owner, result.chain_id, run_started_at, now, lease_seconds
             )
             if result.can_publish:
+                lock_catalog(connection, result.chain_id)
                 connection.execute(
                     "DELETE FROM public.products WHERE chain_id=%s", (result.chain_id,)
                 )
                 with connection.cursor() as cursor:
                     cursor.executemany(_INSERT, ((*row, now, owner.run_id) for row in rows))
+                retire_removed(connection, result.chain_id)
+                reconcile(connection, result.chain_id, passages)
             finished_at = connection.execute("SELECT clock_timestamp()").fetchone()[0]
             if result.can_publish:
                 connection.execute(

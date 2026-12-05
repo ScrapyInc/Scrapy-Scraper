@@ -48,3 +48,24 @@ def reconcile(
         """,
         (chain_id, candidates, chain_id),
     )
+
+
+def lock_catalog(connection: psycopg.Connection, chain_id: str) -> None:
+    """Serialize catalog replacement and embedding reconciliation for a chain."""
+    connection.execute("SELECT id FROM public.chains WHERE id = %s FOR NO KEY UPDATE", (chain_id,))
+
+
+def retire_removed(connection: psycopg.Connection, chain_id: str) -> None:
+    """Retire mappings whose products disappeared from the replacement catalog."""
+    connection.execute(
+        """
+        UPDATE public.product_embedding_revisions AS revision
+        SET is_current = false, lease_token = NULL, lease_expires_at = NULL
+        WHERE revision.chain_id = %s AND revision.is_current
+          AND NOT EXISTS (
+              SELECT 1 FROM public.products AS product
+              WHERE product.chain_id = revision.chain_id AND product.item_code = revision.item_code
+          )
+        """,
+        (chain_id,),
+    )
