@@ -166,6 +166,12 @@ Run `embeddings-drain` to process that work. Backfill enrollment uses its own
 manual mode. To resume locally, run `python -m ingestor.cli embeddings-drain`.
 The local command defaults to 128 claims and 60 seconds.
 
+Dispatch `embeddings-backfill-by-name` with a comma-separated `name_terms` input
+to enroll and embed only products matching any of those whole name tokens. This
+mode uses the same filtered path as the local CLI and leaves other queued
+revisions alone. Repeat the dispatch with the same terms to resume unfinished
+matches.
+
 An expired lease makes a job claimable again. The same document ID is reused
 after an ambiguous upsert or a crash before the ready update. Transient service
 failures defer the affected claims with exponential backoff and jitter. The

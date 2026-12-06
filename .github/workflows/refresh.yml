@@ -12,6 +12,7 @@ on:
           - refresh
           - embeddings-drain
           - embeddings-backfill
+          - embeddings-backfill-by-name
           - embeddings-pilot
           - probe
           - pilot
@@ -19,6 +20,10 @@ on:
         required: true
       run_id:
         description: Optional API-admitted run ID; leave blank for a full refresh
+        type: string
+        required: false
+      name_terms:
+        description: Comma-separated whole product-name tokens for embeddings-backfill-by-name
         type: string
         required: false
 permissions:
@@ -94,11 +99,11 @@ jobs:
             embeddings-drain --all-due --time-budget-seconds 10200
 
   maintenance:
-    if: inputs.mode == 'probe' || inputs.mode == 'pilot' || inputs.mode == 'embeddings-backfill' || inputs.mode == 'embeddings-pilot'
+    if: inputs.mode == 'probe' || inputs.mode == 'pilot' || inputs.mode == 'embeddings-backfill' || inputs.mode == 'embeddings-backfill-by-name' || inputs.mode == 'embeddings-pilot'
     runs-on: ubuntu-24.04
-    timeout-minutes: 47
+    timeout-minutes: ${{ inputs.mode == 'embeddings-backfill-by-name' && 180 || 47 }}
     concurrency:
-      group: ${{ inputs.mode == 'embeddings-pilot' && 'product-embeddings-pilot' || github.run_id }}
+      group: ${{ (inputs.mode == 'embeddings-pilot' || inputs.mode == 'embeddings-backfill-by-name') && 'product-embeddings-pilot' || github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -122,9 +127,11 @@ jobs:
         run: |
           bash .github/scripts/with-database-ca.sh .venv312/bin/python -m ingestor.cli \
             embeddings-backfill
-      - name: Hosted embedding pilot
-        if: inputs.mode == 'embeddings-pilot'
+      - name: Run the embedding pilot or embed selected product names
+        if: inputs.mode == 'embeddings-pilot' || inputs.mode == 'embeddings-backfill-by-name'
         env:
+          EMBEDDING_MODE: ${{ inputs.mode }}
+          EMBEDDING_NAME_TERMS: ${{ inputs.name_terms }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
           DATABASE_SSLROOTCERT: Temp/database-ca.crt
@@ -135,4 +142,9 @@ jobs:
           ZILLIZ_COLLECTION: ${{ vars.ZILLIZ_COLLECTION || secrets.ZILLIZ_COLLECTION }}
         shell: bash
         run: |
-          bash .github/scripts/with-database-ca.sh .venv312/bin/python -m ingestor.embeddings.pilot
+          if [[ "$EMBEDDING_MODE" == embeddings-backfill-by-name ]]; then
+            bash .github/scripts/with-database-ca.sh .venv312/bin/python -m ingestor.cli \
+              embeddings-backfill-by-name --name-terms="$EMBEDDING_NAME_TERMS"
+          else
+            bash .github/scripts/with-database-ca.sh .venv312/bin/python -m ingestor.embeddings.pilot
+          fi
