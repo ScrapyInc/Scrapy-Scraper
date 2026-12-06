@@ -76,6 +76,14 @@ def retire_removed(connection: psycopg.Connection, chain_id: str) -> None:
     )
 
 
+def delete_retired_revision(connection: psycopg.Connection, document_id: int) -> bool:
+    """Remove the retired revision after the caller confirms remote deletion."""
+    row = connection.execute(
+        "SELECT public.delete_retired_embedding_revision(%s::bigint)", (document_id,)
+    ).fetchone()
+    return row == (True,)
+
+
 @dataclass(frozen=True, slots=True)
 class ClaimedEmbedding:
     document_id: int

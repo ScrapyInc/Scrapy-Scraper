@@ -4,11 +4,74 @@ import psycopg
 import pytest
 from psycopg.errors import InsufficientPrivilege
 
+from ingestor.repository import embeddings
 from ingestor.repository.admission import admit_run
 from ingestor.repository.embeddings import claim_due, enroll_pilot, reconcile
 from ingestor.repository.migrate import apply_migrations, load_migrations, rollback_migration
 
 ROOT = Path(__file__).resolve().parents[4]
+
+
+def test_cleanup_migration_only_allows_worker_to_remove_safe_retired_revisions(migration_db):
+    db = migration_db
+    migrations = load_migrations(ROOT)
+    apply_migrations(db, migrations[:8])
+    run = admit_run(db, ("victory",))
+    db.execute(
+        "INSERT INTO public.products (chain_id,item_code,item_name,sample_count,run_id) "
+        "VALUES ('victory','01','Milk',1,%s)",
+        (run.id,),
+    )
+    with db.transaction():
+        reconcile(db, "victory", {"01": "First", "02": "Uncertain"})
+        reconcile(db, "victory", {"01": "Milk", "02": None})
+        db.execute("UPDATE public.product_embedding_revisions SET status='ready' WHERE is_current")
+    retired, uncertain, current = [
+        row[0]
+        for row in db.execute(
+            "SELECT document_id FROM public.product_embedding_revisions ORDER BY document_id"
+        )
+    ]
+    assert apply_migrations(db, migrations) == ("009",)
+    db.execute(
+        "UPDATE public.product_embedding_revisions SET vector_write_unresolved=true "
+        "WHERE document_id=%s",
+        (uncertain,),
+    )
+
+    with db.transaction():
+        db.execute("SET LOCAL ROLE supermarket_search")
+        assert db.execute("SELECT document_id FROM public.ready_product_embeddings").fetchall() == [
+            (current,)
+        ]
+        with pytest.raises(InsufficientPrivilege), db.transaction():
+            embeddings.delete_retired_revision(db, retired)
+
+    with db.transaction():
+        db.execute("SET LOCAL ROLE supermarket_ingestor")
+        with pytest.raises(InsufficientPrivilege), db.transaction():
+            db.execute(
+                "DELETE FROM public.product_embedding_revisions WHERE document_id=%s", (retired,)
+            )
+        assert not embeddings.delete_retired_revision(db, current)
+        assert not embeddings.delete_retired_revision(db, uncertain)
+        assert embeddings.delete_retired_revision(db, retired)
+        assert not embeddings.delete_retired_revision(db, retired)
+
+    with pytest.raises(psycopg.errors.RaiseException, match="UNRESOLVED_VECTOR_WRITES"):
+        rollback_migration(db, migrations, version="009")
+    db.execute(
+        "UPDATE public.product_embedding_revisions SET vector_write_unresolved=false "
+        "WHERE document_id=%s",
+        (uncertain,),
+    )
+    rollback_migration(db, migrations, version="009")
+    assert db.execute(
+        "SELECT to_regprocedure('public.delete_retired_embedding_revision(bigint)')"
+    ).fetchone() == (None,)
+    assert db.execute("SELECT document_id FROM public.ready_product_embeddings").fetchall() == [
+        (current,)
+    ]
 
 
 def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
@@ -165,6 +228,7 @@ def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_
                 batch_size=16,
             )
         assert result.claimed == 0
+    rollback_migration(db, migrations, version="009")
     rollback_migration(db, migrations, version="008")
     assert db.execute("SELECT to_regclass('public.product_embedding_backfill')").fetchone() == (
         None,

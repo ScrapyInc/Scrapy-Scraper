@@ -379,6 +379,12 @@ which exposes the current ready document ID and its catalog product key.
 Product queries retain the existing row layout. The search role can read the
 mapping, and the ingestor role owns work updates.
 
+Migration 009 gives the ingestor role access to a function that removes one
+retired revision by document ID. Call it after confirming deletion in Zilliz.
+Current revisions and revisions with an unresolved vector write remain in
+PostgreSQL. The migration rollback checks for unresolved writes before removing
+the tracking column.
+
 The scraper allocates positive INT64 document IDs from 2^52 through 2^53−1 so
 clients can represent every ID exactly. Before enabling writes, verify this
 range is reserved for this scraper in the existing Zilliz collection. Reverting
