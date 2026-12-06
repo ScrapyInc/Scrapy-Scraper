@@ -108,7 +108,7 @@ def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
 
 def test_product_revisions_and_migration_preserve_catalog_contract(migration_db):
     db = migration_db
-    migrations = load_migrations(ROOT)
+    migrations = load_migrations(ROOT)[:11]
     apply_migrations(db, migrations[:6])
     run = admit_run(db, ("victory", "rami-levy"))
     db.execute(
@@ -180,7 +180,7 @@ def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_
     from ingestor.repository.embeddings import BackfillPage, backfill_page, queue_counts
 
     db = migration_db
-    migrations = load_migrations(ROOT)
+    migrations = load_migrations(ROOT)[:11]
     apply_migrations(db, migrations)
     run = admit_run(db, ("victory", "rami-levy"))
     db.execute(

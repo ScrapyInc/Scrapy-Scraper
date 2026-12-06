@@ -398,3 +398,34 @@ Routine publication preserves the contract of a current revision and uses the
 original contract for newly enrolled products. The worker checks the stored
 fingerprint and uses the revision's model when calling NVIDIA. Rollback refuses
 to discard custom contracts while any revision still uses one.
+
+## Catalog market expansion
+
+Migration 012 adds nullable `country_code` columns to `public.chains` and
+`public.products`. It assigns `IL` to the ten verified Israeli chain IDs,
+including deferred Carrefour. The original three columns of
+`public.ready_product_embeddings` retain their order, with the current product's
+`country_code` appended. Existing writers can omit the new column during rollout.
+
+Before applying the migration, compare existing chain IDs with the explicit list
+in migration 012. Unmapped chains abort the migration. The PostgreSQL exception
+detail contains the affected chain IDs and product counts. The migration CLI
+continues to redact raw PostgreSQL error details.
+
+After expansion, run `db/backfill/catalog_country_batch.sql` as an administrator
+in an autocommit SQL session. Repeat until it reports zero tagged rows. Each
+execution commits up to 5,000 rows, skips rows locked by refreshes, and copies
+country only from the chain record. Retry skipped rows and sweep again once old
+writers have stopped. Use this check before considering the backfill complete.
+
+```sql
+SELECT chain.id, count(product.item_code) AS affected_products
+FROM public.chains AS chain
+LEFT JOIN public.products AS product ON product.chain_id = chain.id
+WHERE chain.country_code IS NULL
+   OR (product.item_code IS NOT NULL AND product.country_code IS DISTINCT FROM chain.country_code)
+GROUP BY chain.id;
+```
+
+The expansion rollback restores the original ready view and removes the country
+columns. Roll back dependent readers and writers before running it.
