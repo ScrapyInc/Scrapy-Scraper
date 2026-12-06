@@ -9,6 +9,7 @@ from ..config import ConfigurationError, load_embedding_service_settings
 from ..logging.types import Logger
 from ..repository.embeddings import enroll_matching_page, matching_queue_counts
 from .client import NvidiaEmbedder
+from .text import CONTRACT, EmbeddingContract
 from .vector_store import ZillizVectorStore
 from .worker import drain
 
@@ -16,14 +17,14 @@ _PAGE_SIZE = 250
 
 
 def _matching_pages(
-    connection: psycopg.Connection, name_terms: Sequence[str]
+    connection: psycopg.Connection, name_terms: Sequence[str], contract: EmbeddingContract
 ) -> Iterator[tuple[int, ...]]:
     chains = connection.execute("SELECT id FROM public.chains ORDER BY id").fetchall()
     for (chain,) in chains:
         after = None
         while True:
             after, documents = enroll_matching_page(
-                connection, chain, after, _PAGE_SIZE, name_terms=name_terms
+                connection, chain, after, _PAGE_SIZE, name_terms=name_terms, contract=contract
             )
             if after is None:
                 break
@@ -39,6 +40,7 @@ def run_filtered_backfill(
     *,
     name_terms: Sequence[str],
     dry_run: bool,
+    contract: EmbeddingContract = CONTRACT,
 ) -> int:
     try:
         with connect() as connection:
@@ -59,7 +61,7 @@ def run_filtered_backfill(
                 store = ZillizVectorStore(
                     http, settings.zilliz_uri, settings.zilliz_token, settings.zilliz_collection
                 )
-                for documents in _matching_pages(connection, name_terms):
+                for documents in _matching_pages(connection, name_terms, contract):
                     result = drain(
                         connection,
                         embedder,
@@ -76,6 +78,7 @@ def run_filtered_backfill(
                         ready_count=result.ready,
                         saved_count=saved,
                         failed_count=result.failed,
+                        contract_mismatch_count=result.contract_mismatches,
                         retry_count=result.retry,
                         stale_count=result.stale,
                         error_code=result.stopped_for,

@@ -122,7 +122,7 @@ def test_product_revisions_and_migration_preserve_catalog_contract(migration_db)
         return tuple(column.name for column in cursor.description), cursor.fetchall()
 
     original = catalog()
-    assert apply_migrations(db, migrations) == ("007", "008", "009", "010")
+    assert apply_migrations(db, migrations) == ("007", "008", "009", "010", "011")
     assert catalog() == original
 
     with db.transaction():
@@ -162,7 +162,7 @@ def test_product_revisions_and_migration_preserve_catalog_contract(migration_db)
     assert old == (second[0], False, "ready")
     assert new[0] not in (first[0], second[0])
     assert new[1:] == (True, "pending")
-    for version in ("010", "009", "008", "007"):
+    for version in ("011", "010", "009", "008", "007"):
         rollback_migration(db, migrations, version=version)
     assert db.execute("SELECT to_regclass('public.ready_product_embeddings')").fetchone() == (None,)
     assert db.execute("SELECT to_regclass('public.product_embedding_revisions')").fetchone() == (
@@ -232,6 +232,7 @@ def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_
                 batch_size=16,
             )
         assert result.claimed == 0
+    rollback_migration(db, migrations, version="011")
     rollback_migration(db, migrations, version="010")
     rollback_migration(db, migrations, version="009")
     rollback_migration(db, migrations, version="008")
@@ -254,7 +255,7 @@ def test_contract_migration_preserves_legacy_revisions_and_blocks_lossy_rollback
         "VALUES ('victory','01','Milk',%s) RETURNING document_id",
         (fingerprint("Milk"),),
     ).fetchone()[0]
-    assert apply_migrations(db, migrations) == ("010",)
+    assert apply_migrations(db, migrations[:10]) == ("010",)
     (legacy_job,) = claim_due(db, 10)
     assert legacy_job.document_id == legacy_id
     assert legacy_job.contract == CONTRACT

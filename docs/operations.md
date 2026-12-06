@@ -105,9 +105,11 @@ No production migration is implied by merging documentation.
 
 ## Product embedding enrollment and drain
 
-Apply migrations 007 through 009 before running embedding work.
+Apply migrations 007 through 011 before running embedding work.
 Migration 007 holds revisions and ready mappings. Migration 008 holds the
-backfill cursor. Migration 009 tracks unresolved vector writes. Review the
+backfill cursor. Migration 009 tracks unresolved vector writes. Migration 010
+records the settings assigned to each revision. Migration 011 associates the
+backfill cursor with its selection and settings. Review the
 existing collection and the scraper's reserved document ID range before
 enabling writes. Use the
 [embedding configuration](configuration.md#embedding-services) settings.
@@ -118,10 +120,13 @@ Use the scraper's Python 3.12 environment from the repository root:
     python -m ingestor.cli embeddings-drain --limit 128
 
 Backfill reads the current catalog, registers pending work and commits the
-keyset cursor with each page. Run the same command until its summary reports
-complete. A new backfill invocation resumes from the saved position. Use
---restart on the first invocation of a new pass after a text format or model
-change. A normal rerun skips unchanged revisions. Publication uses the same
+keyset cursor with each page. A blank `EMBEDDING_BACKFILL_NAME_TERMS` selects
+the whole catalog. A comma-separated list selects any matching whole name token.
+Backfill applies `EMBEDDING_MODEL`, `EMBEDDING_PRODUCT_FIELDS`, and
+`EMBEDDING_REVISION` to the selected products. Run the same command until it
+reports completion. A change in selection or embedding settings starts at the
+beginning. Use `--restart` to start a fresh pass with the same settings. A
+normal rerun skips unchanged revisions. Publication uses the same
 chain lock and reconciliation as backfill, so chain replacements remain the
 source of truth for additions, changes, and removals.
 

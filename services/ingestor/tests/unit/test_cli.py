@@ -166,8 +166,8 @@ def test_backfill_dispatches_without_remote_credentials(monkeypatch):
 
     calls = []
 
-    def backfill(connect, logger, *, pages, page_size, restart):
-        calls.append((pages, page_size, restart))
+    def backfill(connect, logger, *, pages, page_size, restart, embedding):
+        calls.append((pages, page_size, restart, embedding.name_terms))
         return 0
 
     monkeypatch.setattr(cli, "run_embedding_backfill", backfill)
@@ -179,4 +179,4 @@ def test_backfill_dispatches_without_remote_credentials(monkeypatch):
         )
         == 0
     )
-    assert calls == [(2, 10, True)]
+    assert calls == [(2, 10, True, ())]

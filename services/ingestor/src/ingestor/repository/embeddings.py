@@ -1,5 +1,6 @@
 """Reconcile product-scoped embedding revisions inside a catalog transaction."""
 
+import json
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -395,17 +396,28 @@ def enroll_pilot(connection: psycopg.Connection) -> tuple[tuple[int, ...], tuple
 
 
 def backfill_page(
-    connection: psycopg.Connection, limit: int, *, restart: bool = False
+    connection: psycopg.Connection,
+    limit: int,
+    *,
+    restart: bool = False,
+    name_terms: Sequence[str] = (),
+    contract: EmbeddingContract = CONTRACT,
 ) -> BackfillPage:
     """Visit a bounded keyset page and commit its cursor with the revisions."""
+    terms = sorted(set(name_terms))
+    scope_key = (
+        None
+        if not terms and contract == CONTRACT
+        else fingerprint(json.dumps(terms, ensure_ascii=False), contract)
+    )
     _require_idle(connection)
     with connection.transaction():
         _timeouts(connection)
-        chain_id, last_code, complete = connection.execute(
-            "SELECT chain_id, item_code, complete FROM public.product_embedding_backfill "
-            "WHERE singleton FOR UPDATE"
+        chain_id, last_code, complete, previous_scope_key = connection.execute(
+            "SELECT chain_id, item_code, complete, scope_key "
+            "FROM public.product_embedding_backfill WHERE singleton FOR UPDATE"
         ).fetchone()
-        if restart:
+        if restart or scope_key != previous_scope_key:
             chain_id, last_code, complete = None, None, False
         if complete:
             return BackfillPage(complete=True)
@@ -417,14 +429,16 @@ def backfill_page(
         for (chain,) in chains:
             lock_catalog(connection, chain)
             after = last_code if chain == chain_id else None
-            passages = _catalog_page(connection, chain, after, limit)
+            passages = _catalog_page(
+                connection, chain, after, limit, name_terms=terms or None, contract=contract
+            )
             if not passages:
                 continue
-            registered = reconcile(connection, chain, passages)
+            registered = reconcile(connection, chain, passages, contract=contract)
             connection.execute(
                 "UPDATE public.product_embedding_backfill "
-                "SET chain_id=%s, item_code=%s, complete=false WHERE singleton",
-                (chain, next(reversed(passages))),
+                "SET chain_id=%s, item_code=%s, complete=false, scope_key=%s WHERE singleton",
+                (chain, next(reversed(passages)), scope_key),
             )
             return BackfillPage(
                 len(passages),
@@ -434,7 +448,8 @@ def backfill_page(
 
         connection.execute(
             "UPDATE public.product_embedding_backfill SET chain_id=NULL, item_code=NULL, "
-            "complete=true WHERE singleton"
+            "complete=true, scope_key=%s WHERE singleton",
+            (scope_key,),
         )
         return BackfillPage(complete=True)
 

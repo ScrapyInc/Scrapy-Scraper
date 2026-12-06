@@ -167,6 +167,7 @@ def main(
                     pages=args.pages,
                     page_size=args.page_size,
                     restart=args.restart,
+                    embedding=settings.embedding,
                 )
             if args.command == "embeddings-backfill-by-name":
                 return run_filtered_backfill(
@@ -176,6 +177,7 @@ def main(
                     logger,
                     name_terms=args.name_terms,
                     dry_run=args.dry_run,
+                    contract=settings.embedding.contract,
                 )
             return run_embedding_drain(
                 connect, process, settings.embedding_batch_size, logger, limit=args.limit

@@ -862,3 +862,64 @@ def test_mixed_queue_uses_enrolled_models_and_skips_corrupt_fingerprints(harness
     assert db.execute(
         "SELECT item_code, status FROM public.product_embedding_revisions ORDER BY item_code"
     ).fetchall() == [("01", "ready"), ("02", "ready"), ("03", "pending")]
+
+
+def test_backfill_dispatch_resumes_and_restarts_when_scope_or_contract_changes(harness):
+    db, connect, _ = harness
+    run = admit_run(db, ("victory",))
+    for code, title in [
+        ("01", "Milk 1"),
+        ("02", "Milk 2"),
+        ("015", "Whole bread"),
+    ]:
+        db.execute(
+            "INSERT INTO public.products "
+            "(chain_id,item_code,item_name,name_tokens,sample_count,run_id) "
+            "VALUES ('victory',%s,%s,%s,1,%s)",
+            (code, title, list(tokenize(title)), run.id),
+        )
+
+    def current():
+        return dict(
+            db.execute(
+                "SELECT item_code, document_id FROM public.product_embedding_revisions "
+                "WHERE is_current ORDER BY item_code"
+            )
+        )
+
+    def backfill(terms, revision="2", *, pages="1"):
+        return main(
+            ["embeddings-backfill", "--pages", pages, "--page-size", "1"],
+            env={
+                "DATABASE_URL": "postgresql://worker@db.test/catalog",
+                "EMBEDDING_BACKFILL_NAME_TERMS": terms,
+                "EMBEDDING_PRODUCT_FIELDS": "item_name",
+                "EMBEDDING_REVISION": revision,
+            },
+            connection_factory=connect,
+            transport=Capture(),
+        )
+
+    assert backfill("milk") == 0
+    first = current()
+    assert set(first) == {"01"}
+    assert backfill("two words") == 2
+    assert current() == first
+    assert backfill("MILK") == 0
+    selected = current()
+    assert set(selected) == {"01", "02"}
+    assert selected["01"] == first["01"]
+    assert backfill("milk") == 0  # Complete the scoped traversal.
+
+    assert backfill("bread") == 0
+    with_bread = current()
+    assert set(with_bread) == {"01", "02", "015"}
+    assert {code: with_bread[code] for code in selected} == selected
+
+    assert backfill("  ", revision="3", pages="10") == 0
+    full = current()
+    assert set(full) == set(with_bread)
+    assert not set(full.values()).intersection(with_bread.values())
+    assert backfill("", revision="4") == 0
+    assert current()["01"] != full["01"]
+    assert current()["02"] == full["02"]
