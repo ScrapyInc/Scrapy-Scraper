@@ -1,20 +1,32 @@
 """Reconcile product-scoped embedding revisions inside a catalog transaction."""
 
+import json
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from ..embeddings.text import embedding_text, fingerprint
+from ..embeddings.text import (
+    CONTRACT,
+    EmbeddingContract,
+    contract_from_record,
+    embedding_text,
+    fingerprint,
+)
 from .admission import _require_idle, _timeouts
 
 
 def reconcile(
-    connection: psycopg.Connection, chain_id: str, passages: Mapping[str, str | None]
+    connection: psycopg.Connection,
+    chain_id: str,
+    passages: Mapping[str, str | None],
+    *,
+    contract: EmbeddingContract = CONTRACT,
 ) -> int:
     """Register changed passages. The caller serializes writers for this chain."""
     if not passages:
@@ -24,7 +36,7 @@ def reconcile(
             {
                 "item_code": code,
                 "passage": passage,
-                "fingerprint": None if passage is None else fingerprint(passage),
+                "fingerprint": None if passage is None else fingerprint(passage, contract),
             }
             for code, passage in passages.items()
         ]
@@ -41,8 +53,9 @@ def reconcile(
     )
     return connection.execute(
         """
-        INSERT INTO public.product_embedding_revisions (chain_id, item_code, passage, fingerprint)
-        SELECT %s, item_code, passage, fingerprint
+        INSERT INTO public.product_embedding_revisions
+            (chain_id, item_code, passage, fingerprint, contract)
+        SELECT %s, item_code, passage, fingerprint, %s
         FROM jsonb_to_recordset(%s) AS candidate(item_code text, passage text, fingerprint text)
         WHERE fingerprint IS NOT NULL
           AND NOT EXISTS (
@@ -51,8 +64,28 @@ def reconcile(
                 AND revision.is_current
           )
         """,
-        (chain_id, candidates, chain_id),
+        (chain_id, None if contract == CONTRACT else Jsonb(asdict(contract)), candidates, chain_id),
     ).rowcount
+
+
+def reconcile_publication(
+    connection: psycopg.Connection, chain_id: str, products: Mapping[str, Mapping[str, str]]
+) -> None:
+    """Keep each current product's contract and enroll unassigned products with the default."""
+    assigned = {
+        code: contract_from_record(record)
+        for code, record in connection.execute(
+            "SELECT item_code, contract FROM public.product_embedding_revisions "
+            "WHERE chain_id=%s AND is_current AND contract IS NOT NULL",
+            (chain_id,),
+        )
+    }
+    passages: dict[EmbeddingContract, dict[str, str | None]] = defaultdict(dict)
+    for code, fields in products.items():
+        contract = assigned.get(code, CONTRACT)
+        passages[contract][code] = embedding_text(fields, contract)
+    for contract, group in passages.items():
+        reconcile(connection, chain_id, group, contract=contract)
 
 
 def lock_catalog(connection: psycopg.Connection, chain_id: str) -> None:
@@ -76,6 +109,61 @@ def retire_removed(connection: psycopg.Connection, chain_id: str) -> None:
     )
 
 
+def retired_document_page(
+    connection: psycopg.Connection, after: int, limit: int
+) -> tuple[int, ...]:
+    return tuple(
+        document_id
+        for (document_id,) in connection.execute(
+            """
+            SELECT document_id FROM public.product_embedding_revisions
+            WHERE NOT is_current AND NOT vector_write_unresolved AND document_id > %s
+            ORDER BY document_id LIMIT %s
+            """,
+            (after, limit),
+        )
+    )
+
+
+def retired_vector_counts(connection: psycopg.Connection) -> tuple[int, int]:
+    return connection.execute(
+        "SELECT count(*), count(*) FILTER (WHERE vector_write_unresolved) "
+        "FROM public.product_embedding_revisions WHERE NOT is_current"
+    ).fetchone()
+
+
+def delete_retired_revision(connection: psycopg.Connection, document_id: int) -> bool:
+    """Remove the retired revision after the caller confirms remote deletion."""
+    row = connection.execute(
+        "SELECT public.delete_retired_embedding_revision(%s::bigint)", (document_id,)
+    ).fetchone()
+    return row == (True,)
+
+
+@contextmanager
+def lock_vector_document(connection: psycopg.Connection, document_id: int) -> Iterator[bool]:
+    """Keep writes and deletes exclusive without holding a database transaction over HTTP."""
+    _require_idle(connection)
+    acquired = connection.execute(
+        "SELECT pg_try_advisory_lock(%s::bigint)", (document_id,)
+    ).fetchone() == (True,)
+    try:
+        yield acquired
+    finally:
+        if acquired and not connection.closed:
+            connection.execute("SELECT pg_advisory_unlock(%s::bigint)", (document_id,))
+
+
+def revision_is_deletable(connection: psycopg.Connection, document_id: int) -> bool | None:
+    """Return None if the revision has already been removed."""
+    row = connection.execute(
+        "SELECT NOT is_current AND NOT vector_write_unresolved "
+        "FROM public.product_embedding_revisions WHERE document_id=%s",
+        (document_id,),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 @dataclass(frozen=True, slots=True)
 class ClaimedEmbedding:
     document_id: int
@@ -83,6 +171,42 @@ class ClaimedEmbedding:
     fingerprint: str
     attempts: int
     token: UUID = field(repr=False)
+    contract: EmbeddingContract = CONTRACT
+
+
+def begin_vector_write(connection: psycopg.Connection, job: ClaimedEmbedding) -> bool | None:
+    """Commit the write marker, returning its previous value or None for a stale claim."""
+    _require_idle(connection)
+    with connection.transaction():
+        _timeouts(connection)
+        row = connection.execute(
+            """
+            SELECT vector_write_unresolved FROM public.product_embedding_revisions
+            WHERE document_id=%s AND is_current AND status='pending'
+              AND lease_token=%s AND lease_expires_at > clock_timestamp()
+            FOR UPDATE
+            """,
+            (job.document_id, job.token),
+        ).fetchone()
+        if row is None:
+            return None
+        connection.execute(
+            "UPDATE public.product_embedding_revisions SET vector_write_unresolved=true "
+            "WHERE document_id=%s",
+            (job.document_id,),
+        )
+        return row[0]
+
+
+def confirm_vector_write(connection: psycopg.Connection, document_id: int) -> None:
+    _require_idle(connection)
+    with connection.transaction():
+        _timeouts(connection)
+        connection.execute(
+            "UPDATE public.product_embedding_revisions SET vector_write_unresolved=false "
+            "WHERE document_id=%s",
+            (document_id,),
+        )
 
 
 def claim_due(
@@ -114,7 +238,7 @@ def claim_due(
                 attempts = attempts + 1
             FROM due
             WHERE revision.document_id = due.document_id
-            RETURNING revision.document_id, passage, fingerprint, attempts, lease_token
+            RETURNING revision.document_id, passage, fingerprint, attempts, lease_token, contract
             """,
             {
                 "ids": None if document_ids is None else list(document_ids),
@@ -123,7 +247,7 @@ def claim_due(
                 "lease": timedelta(seconds=lease_seconds),
             },
         ).fetchall()
-    return tuple(ClaimedEmbedding(*row) for row in rows)
+    return tuple(ClaimedEmbedding(*row[:-1], contract_from_record(row[-1])) for row in rows)
 
 
 def finish_claim(
@@ -161,18 +285,30 @@ class BackfillPage:
 
 
 def _catalog_page(
-    connection: psycopg.Connection, chain: str, after: str | None, limit: int
+    connection: psycopg.Connection,
+    chain: str,
+    after: str | None,
+    limit: int,
+    *,
+    name_terms: Sequence[str] | None = None,
+    contract: EmbeddingContract = CONTRACT,
 ) -> dict[str, str | None]:
     rows = connection.execute(
         """
         SELECT item_code, item_name, manufacture_name, manufacture_item_description,
                quantity, unit_qty
         FROM public.products
-        WHERE chain_id = %s AND item_code > coalesce(%s, '')
+        WHERE chain_id = %(chain)s AND item_code > coalesce(%(after)s, '')
+          AND (%(terms)s::text[] IS NULL OR name_tokens && %(terms)s::text[])
         ORDER BY item_code
-        LIMIT %s
+        LIMIT %(limit)s
         """,
-        (chain, after, limit),
+        {
+            "chain": chain,
+            "after": after,
+            "limit": limit,
+            "terms": None if name_terms is None else list(name_terms),
+        },
     ).fetchall()
     return {
         code: embedding_text(
@@ -182,9 +318,65 @@ def _catalog_page(
                 "manufacture_item_description": description,
                 "quantity": quantity,
                 "unit_qty": unit,
-            }
+            },
+            contract,
         )
         for code, title, manufacturer, description, quantity, unit in rows
+    }
+
+
+def enroll_matching_page(
+    connection: psycopg.Connection,
+    chain: str,
+    after: str | None,
+    limit: int,
+    *,
+    name_terms: Sequence[str],
+    contract: EmbeddingContract = CONTRACT,
+) -> tuple[str | None, tuple[int, ...]]:
+    """Enroll one page under the publication lock and return only its exact revision IDs."""
+    _require_idle(connection)
+    with connection.transaction():
+        _timeouts(connection)
+        lock_catalog(connection, chain)
+        passages = _catalog_page(
+            connection, chain, after, limit, name_terms=name_terms, contract=contract
+        )
+        if not passages:
+            return None, ()
+        reconcile(connection, chain, passages, contract=contract)
+        rows = connection.execute(
+            """
+            SELECT document_id FROM public.product_embedding_revisions
+            WHERE chain_id = %s AND is_current AND item_code = ANY(%s)
+            """,
+            (chain, [code for code, passage in passages.items() if passage is not None]),
+        ).fetchall()
+        return next(reversed(passages)), tuple(document_id for (document_id,) in rows)
+
+
+def matching_queue_counts(
+    connection: psycopg.Connection, name_terms: Sequence[str]
+) -> dict[str, int]:
+    matched, ready, pending, failed = connection.execute(
+        """
+        SELECT count(*), count(*) FILTER (WHERE revision.status = 'ready'),
+               count(*) FILTER (WHERE revision.status = 'pending'),
+               count(*) FILTER (WHERE revision.status = 'failed')
+        FROM public.products AS product
+        LEFT JOIN public.product_embedding_revisions AS revision
+            ON revision.chain_id = product.chain_id AND revision.item_code = product.item_code
+            AND revision.is_current
+        WHERE product.name_tokens && %s::text[]
+        """,
+        (list(name_terms),),
+    ).fetchone()
+    return {
+        "matched_count": matched,
+        "ready_count": ready,
+        "pending_count": pending,
+        "failed_count": failed,
+        "unenrolled_count": matched - ready - pending - failed,
     }
 
 
@@ -227,17 +419,28 @@ def enroll_pilot(connection: psycopg.Connection) -> tuple[tuple[int, ...], tuple
 
 
 def backfill_page(
-    connection: psycopg.Connection, limit: int, *, restart: bool = False
+    connection: psycopg.Connection,
+    limit: int,
+    *,
+    restart: bool = False,
+    name_terms: Sequence[str] = (),
+    contract: EmbeddingContract = CONTRACT,
 ) -> BackfillPage:
     """Visit a bounded keyset page and commit its cursor with the revisions."""
+    terms = sorted(set(name_terms))
+    scope_key = (
+        None
+        if not terms and contract == CONTRACT
+        else fingerprint(json.dumps(terms, ensure_ascii=False), contract)
+    )
     _require_idle(connection)
     with connection.transaction():
         _timeouts(connection)
-        chain_id, last_code, complete = connection.execute(
-            "SELECT chain_id, item_code, complete FROM public.product_embedding_backfill "
-            "WHERE singleton FOR UPDATE"
+        chain_id, last_code, complete, previous_scope_key = connection.execute(
+            "SELECT chain_id, item_code, complete, scope_key "
+            "FROM public.product_embedding_backfill WHERE singleton FOR UPDATE"
         ).fetchone()
-        if restart:
+        if restart or scope_key != previous_scope_key:
             chain_id, last_code, complete = None, None, False
         if complete:
             return BackfillPage(complete=True)
@@ -249,14 +452,16 @@ def backfill_page(
         for (chain,) in chains:
             lock_catalog(connection, chain)
             after = last_code if chain == chain_id else None
-            passages = _catalog_page(connection, chain, after, limit)
+            passages = _catalog_page(
+                connection, chain, after, limit, name_terms=terms or None, contract=contract
+            )
             if not passages:
                 continue
-            registered = reconcile(connection, chain, passages)
+            registered = reconcile(connection, chain, passages, contract=contract)
             connection.execute(
                 "UPDATE public.product_embedding_backfill "
-                "SET chain_id=%s, item_code=%s, complete=false WHERE singleton",
-                (chain, next(reversed(passages))),
+                "SET chain_id=%s, item_code=%s, complete=false, scope_key=%s WHERE singleton",
+                (chain, next(reversed(passages)), scope_key),
             )
             return BackfillPage(
                 len(passages),
@@ -266,7 +471,8 @@ def backfill_page(
 
         connection.execute(
             "UPDATE public.product_embedding_backfill SET chain_id=NULL, item_code=NULL, "
-            "complete=true WHERE singleton"
+            "complete=true, scope_key=%s WHERE singleton",
+            (scope_key,),
         )
         return BackfillPage(complete=True)
 

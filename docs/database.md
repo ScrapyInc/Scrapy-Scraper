@@ -379,9 +379,22 @@ which exposes the current ready document ID and its catalog product key.
 Product queries retain the existing row layout. The search role can read the
 mapping, and the ingestor role owns work updates.
 
+Migration 009 gives the ingestor role access to a function that removes one
+retired revision by document ID. Call it after confirming deletion in Zilliz.
+Current revisions and revisions with an unresolved vector write remain in
+PostgreSQL. The migration rollback checks for unresolved writes before removing
+the tracking column.
+
 The scraper allocates positive INT64 document IDs from 2^52 through 2^53−1 so
 clients can represent every ID exactly. Before enabling writes, verify this
 range is reserved for this scraper in the existing Zilliz collection. Reverting
 the writer preserves the ID sequence. Rolling back migration 007 drops the
 queue, mapping and sequence, so coordinate any later reapply with the existing
 Zilliz documents under the collection's retention rules.
+
+Migration 010 records the embedding contract on each revision. A null contract
+means the original settings, including for rows created before the migration.
+Routine publication preserves the contract of a current revision and uses the
+original contract for newly enrolled products. The worker checks the stored
+fingerprint and uses the revision's model when calling NVIDIA. Rollback refuses
+to discard custom contracts while any revision still uses one.

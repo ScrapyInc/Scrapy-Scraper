@@ -214,7 +214,8 @@ the variable without echoing its value; argument errors also withhold raw input.
 refreshes, authorized manual run IDs, source-only probes and CI isolation. Add
 the repository secret `DATABASE_URL`; no `.env` file is used or uploaded. CI
 receives only a disposable local test database, never the production secret.
-Refresh jobs are capped at 45 minutes and do not cancel unrelated runs.
+Catalog ingestion has a 30-minute job cap. Embedding and cleanup have a
+separate 180-minute cap.
 
 The production schema must be explicitly migrated before the first refresh.
 Schedules activate from the default branch after review/merge; pushing a feature

@@ -105,10 +105,13 @@ No production migration is implied by merging documentation.
 
 ## Product embedding enrollment and drain
 
-Apply migrations 007 and 008 before running a refresh on this version.
+Apply migrations 007 through 011 before running embedding work.
 Migration 007 holds revisions and ready mappings. Migration 008 holds the
-backfill cursor. Review the existing collection and the scraper's reserved
-document ID range before enabling writes. Use the
+backfill cursor. Migration 009 tracks unresolved vector writes. Migration 010
+records the settings assigned to each revision. Migration 011 associates the
+backfill cursor with its selection and settings. Review the
+existing collection and the scraper's reserved document ID range before
+enabling writes. Use the
 [embedding configuration](configuration.md#embedding-services) settings.
 
 Use the scraper's Python 3.12 environment from the repository root:
@@ -117,10 +120,13 @@ Use the scraper's Python 3.12 environment from the repository root:
     python -m ingestor.cli embeddings-drain --limit 128
 
 Backfill reads the current catalog, registers pending work and commits the
-keyset cursor with each page. Run the same command until its summary reports
-complete. A new backfill invocation resumes from the saved position. Use
---restart on the first invocation of a new pass after a text format or model
-change. A normal rerun skips unchanged revisions. Publication uses the same
+keyset cursor with each page. A blank `EMBEDDING_BACKFILL_NAME_TERMS` selects
+the whole catalog. A comma-separated list selects any matching whole name token.
+Backfill applies `EMBEDDING_MODEL`, `EMBEDDING_PRODUCT_FIELDS`, and
+`EMBEDDING_REVISION` to the selected products. Run the same command until it
+reports completion. A change in selection or embedding settings starts at the
+beginning. Use `--restart` to start a fresh pass with the same settings. A
+normal rerun skips unchanged revisions. Publication uses the same
 chain lock and reconciliation as backfill, so chain replacements remain the
 source of truth for additions, changes, and removals.
 
@@ -132,14 +138,46 @@ input errors, or superseded claims that lost their fence. Document resolution
 uses public.ready_product_embeddings. Failed input becomes eligible for fresh
 work when the product's embedding input changes.
 
+Embedding writes use a PostgreSQL lock for each document ID across the remote
+request. Use a direct database connection or a session pooler. A timed-out
+write keeps its unresolved marker, even if a later retry succeeds. Before
+enabling retirement cleanup, stop older embedding writers and confirm their
+outstanding requests have settled. Keep each PostgreSQL revision queue paired
+with its original Zilliz collection.
+
 A price-only refresh keeps the document ID, current revision and work status.
-A refresh that changes text allocates a fresh ID. Superseded Zilliz rows can
-persist after refresh or delayed writes. Track their growth and follow the
-collection's retention rules before any cleanup. For rollback, pause drains
-and consumption of ready mappings, then revert the writer while preserving
+A refresh that changes text allocates a fresh ID under the product's current
+contract. The drain attempts retired vector deletion twice before embedding and
+retries remaining failures once afterward. It keeps any unconfirmed deletion
+in PostgreSQL for a later run. The final summary includes the count of retired
+rows with unresolved writes. For rollback, pause drains and consumption of
+ready mappings, then revert the writer while preserving
 the embedding tables and sequence. Run a fresh backfill with the embedding-aware
 writer before resuming use of ready mappings. Use migration rollback only after
 coordinating database and collection state under the same retention rules.
+
+### Local backfill by product name
+
+From the repository root in PowerShell, preview the current matches with the
+scraper's Python 3.12 environment and configured database:
+
+```powershell
+$embeddingTerms = 'מים,ביצה,ביצים,קמח,סוכר,מלח,שמרים,שמן,וניל,שוקולד,קקאו,חמאה'
+& .venv312/Scripts/python.exe -m ingestor.cli embeddings-backfill-by-name --name-terms $embeddingTerms --dry-run
+```
+
+After checking the counts, run the same command without `--dry-run` to process
+all matches. Configure `NVIDIA_NIM_KEY`, `ZILLIZ_URI`, `ZILLIZ_TOKEN`, and
+`ZILLIZ_COLLECTION` in the local environment for the write run. Keep the
+local process running until the summary reports `complete=true`.
+
+The filter matches any listed whole token using the catalog's product-name
+tokenizer. For example, `סוכר חום` matches `סוכר`. Each page registers
+and claims only matching revisions, and each product gets both vector
+dimensions. Rerun with the same terms after an interruption or a provider
+retry delay. Completed revisions are reused, and outstanding leases become
+claimable when they expire. Unrelated work stays outside the command's drain,
+and the full-catalog backfill cursor is independent.
 
 ### Hosted pilot
 

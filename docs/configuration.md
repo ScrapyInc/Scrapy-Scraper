@@ -28,7 +28,7 @@ process. Remote connections verify the server certificate and hostname. Local
 test SSL exemptions apply only to loopback ingestor_test databases.
 
 GitHub Actions requires repository secrets DATABASE_URL and DATABASE_CA_CERT.
-The latter contains the complete PEM certificate. The refresh step writes it to
+The latter contains the complete PEM certificate. Database-connected steps write it to
 Temp/database-ca.crt, validates the format and removes it on exit. Its path is
 set automatically. Neither secret is passed to CI verification or source pilots.
 
@@ -62,12 +62,17 @@ the launching process. The examples below use placeholders.
 |---|---|
 | NVIDIA_NIM_KEY | NVIDIA NIM API key |
 | EMBEDDING_BATCH_SIZE | Positive input count per call. Default 16 |
+| EMBEDDING_MODEL | Model assigned by explicit backfill. Default `nvidia/nemotron-3.5-embed-8b` |
+| EMBEDDING_PRODUCT_FIELDS | Ordered embedding fields. Default `item_name,manufacture_name,manufacture_item_description,quantity,unit_qty` |
+| EMBEDDING_REVISION | Positive integer used to request re-embedding on explicit backfill. Default 1 |
+| EMBEDDING_BACKFILL_NAME_TERMS | Comma-separated whole name tokens. A blank value selects the entire catalog |
 | ZILLIZ_URI | HTTPS cluster endpoint such as https://cluster.example.invalid |
 | ZILLIZ_TOKEN | Zilliz API key or username and password joined by a colon |
 | ZILLIZ_COLLECTION | Existing collection name such as products |
 
 The adapter uses the pinned HTTP client already installed by the ingestor.
 It checks explicit INT64 IDs and both vector fields and their AUTOINDEX/COSINE
-indexes before upserting. The cluster credential needs collection and index
-description privileges and permission to upsert entities. See
+indexes before upserting or deleting. The cluster credential needs collection
+and index description privileges and permission to upsert, delete, and get
+entities. See
 [the database guide](database.md#product-embedding-work) for the ID allocation.

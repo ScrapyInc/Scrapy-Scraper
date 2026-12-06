@@ -410,3 +410,36 @@ def test_publication_reuses_unchanged_embeddings_and_retires_other_revisions(
     assert db.execute(
         "SELECT item_price FROM public.products WHERE item_code='price'"
     ).fetchone() == ("19.90",)
+
+
+def test_publication_keeps_contract_assigned_by_scoped_backfill(publication_db):
+    from ingestor.embeddings.text import CONTRACT
+    from ingestor.repository.embeddings import enroll_matching_page
+
+    db = publication_db
+    initial = collection("milk", "bread")
+    bread, milk = (
+        replace(product, fields=product.fields | {"item_name": product.item_code})
+        for product in initial.aggregation.products
+    )
+    initial = replace(initial, aggregation=replace(initial.aggregation, products=(milk, bread)))
+    assert publish_collection(db, owner_for(db), initial)
+    custom = replace(CONTRACT, model="test/custom-embed", product_fields=("item_name",))
+    _, (milk_id,) = enroll_matching_page(
+        db, "victory", None, 10, name_terms=("milk",), contract=custom
+    )
+    db.execute("UPDATE public.product_embedding_revisions SET status='ready' WHERE is_current")
+    assert publish_collection(db, owner_for(db), initial)
+    assert db.execute(
+        "SELECT document_id FROM public.ready_product_embeddings WHERE item_code='milk'"
+    ).fetchone() == (milk_id,)
+
+    edited_milk = replace(milk, fields=milk.fields | {"item_name": "Fresh milk"})
+    refreshed = replace(
+        initial, aggregation=replace(initial.aggregation, products=(edited_milk, bread))
+    )
+    assert publish_collection(db, owner_for(db), refreshed)
+    assert db.execute(
+        "SELECT item_code, status, contract->>'model' FROM public.product_embedding_revisions "
+        "WHERE is_current ORDER BY item_code"
+    ).fetchall() == [("bread", "ready", None), ("milk", "pending", custom.model)]

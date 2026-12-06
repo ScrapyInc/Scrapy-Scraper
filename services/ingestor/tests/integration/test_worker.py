@@ -11,14 +11,17 @@ import pytest
 
 from ingestor.cli import main
 from ingestor.config import load_settings
+from ingestor.embeddings import filtered, worker
 from ingestor.embeddings.client import NvidiaEmbedder
+from ingestor.embeddings.remote import RemoteError
 from ingestor.embeddings.vector_store import ZillizVectorStore
 from ingestor.embeddings.worker import drain
 from ingestor.logging import create_logger
+from ingestor.normalization import tokenize
 from ingestor.providers.stream import SourceError
 from ingestor.providers.types import Branch, BranchIdentity, BranchKind, FileKind, PublishedFile
 from ingestor.repository.admission import admit_run
-from ingestor.repository.embeddings import claim_due, finish_claim, reconcile
+from ingestor.repository.embeddings import claim_due, finish_claim, lock_vector_document, reconcile
 from ingestor.repository.migrate import apply_migrations, load_migrations
 from ingestor.repository.recovery import get_run_status
 from ingestor.runs.worker import run_worker
@@ -416,6 +419,7 @@ class EmbeddingServices:
         self.db = db
         self.failure = failure
         self.batches = []
+        self.models = []
         self.rows = {}
         self.writes = []
         self.before_write = None
@@ -427,6 +431,7 @@ class EmbeddingServices:
         path = request.url.path
         if path == "/v1/embeddings":
             self.batches.append(body["input"])
+            self.models.append(body["model"])
             if self.failure == "nvidia":
                 return httpx.Response(429, headers={"Retry-After": "20"})
             if self.failure == "input" and (
@@ -457,6 +462,14 @@ class EmbeddingServices:
             data = [
                 {"fieldName": body["indexName"], "indexType": "AUTOINDEX", "metricType": "COSINE"}
             ]
+        elif path.endswith("/entities/delete"):
+            if self.failure == "delete":
+                raise httpx.ReadTimeout("fixture: delete outcome unknown")
+            removed = self.rows.pop(int(body["id"]), None)
+            data = {"deleteCount": int(removed is not None)}
+        elif path.endswith("/entities/get"):
+            assert body["consistencyLevel"] == "Strong"
+            data = [{"primary_key": key} for key in body["id"] if key in self.rows]
         else:
             assert path.endswith("/entities/upsert")
             (row,) = body["data"]
@@ -479,6 +492,79 @@ class EmbeddingServices:
                 batch_size=16,
                 limit=limit,
             )
+
+    def cleanup(self, document_id):
+        with httpx.Client(transport=httpx.MockTransport(self)) as http:
+            store = ZillizVectorStore(http, "https://zilliz.test", "stub", "products")
+            store.validate_schema()
+            return worker.cleanup_retired_vector(self.db, store, document_id)
+
+
+def test_filtered_backfill_only_sends_matching_names_and_resumes(harness, monkeypatch):
+    db, connect, _ = harness
+    run = admit_run(db, ("victory",))
+    db.execute("DELETE FROM public.chain_leases WHERE run_id=%s", (run.id,))
+    for item_code, title, description in (
+        ("01", "סוכר חום", None),
+        ("02", "קמח וסוכר", None),
+        ("03", "סוכריות", "סוכר"),
+        ("04", "ביסקוויט", "קמח"),
+        ("05", "מים", None),
+        ("06", "שמן", None),
+    ):
+        db.execute(
+            "INSERT INTO public.products (chain_id,item_code,item_name,"
+            "manufacture_item_description,name_tokens,sample_count,run_id) "
+            "VALUES ('victory',%s,%s,%s,%s,1,%s)",
+            (item_code, title, description, list(tokenize(title)), run.id),
+        )
+    with db.transaction():
+        reconcile(db, "victory", {"05": "מים", "06": "שמן"})
+        db.execute(
+            "UPDATE public.product_embedding_revisions SET status='ready' WHERE item_code='05'"
+        )
+
+    services = EmbeddingServices(db, "nvidia")
+    client = httpx.Client
+    monkeypatch.setattr(
+        filtered.httpx, "Client", lambda **_: client(transport=httpx.MockTransport(services))
+    )
+    monkeypatch.setattr(filtered, "_PAGE_SIZE", 1)
+    args = ["embeddings-backfill-by-name", "--name-terms", "סוכר, קמח, מים, סוכר"]
+    database = {"DATABASE_URL": "postgresql://worker@db.test/catalog"}
+    env = database | {
+        "NVIDIA_NIM_KEY": "stub",
+        "ZILLIZ_URI": "https://zilliz.test",
+        "ZILLIZ_TOKEN": "stub",
+        "ZILLIZ_COLLECTION": "products",
+    }
+    capture = Capture()
+    assert (
+        main(args + ["--dry-run"], env=database, connection_factory=connect, transport=capture) == 0
+    )
+    assert capture.records[-1]["fields"]["matched_count"] == 3
+    assert capture.records[-1]["fields"]["ready_count"] == 1
+    assert db.execute("SELECT count(*) FROM public.product_embedding_revisions").fetchone() == (2,)
+    assert not services.batches
+    assert main(args, env=env, connection_factory=connect, transport=capture) == 1
+    assert services.batches == [["סוכר חום"]]
+    db.execute("UPDATE public.product_embedding_revisions SET next_attempt_at=now()")
+
+    services.failure = None
+    assert main(args, env=env, connection_factory=connect, transport=capture) == 0
+    assert services.batches == [["סוכר חום"], ["סוכר חום"], ["קמח וסוכר"]]
+    assert len(services.rows) == 2
+    for row in services.rows.values():
+        assert len(row["vector2048"]) == 2048
+        assert len(row["vector768"]) == 768
+    assert db.execute(
+        "SELECT item_code, status FROM public.product_embedding_revisions ORDER BY item_code"
+    ).fetchall() == [("01", "ready"), ("02", "ready"), ("05", "ready"), ("06", "pending")]
+    assert main(args, env=env, connection_factory=connect, transport=capture) == 0
+    assert len(services.batches) == 3
+    assert db.execute(
+        "SELECT chain_id, item_code, complete FROM public.product_embedding_backfill"
+    ).fetchone() == (None, None, False)
 
 
 @pytest.mark.parametrize("failure", [None, "nvidia", "zilliz"])
@@ -529,6 +615,10 @@ def test_embeddings_after_publication_and_resume_follow_same_document_ids(harnes
         assert len(row["vector768"]) == 768
     if failure == "zilliz":
         assert services.writes.count(services.writes[0]) == 2
+        assert db.execute(
+            "SELECT document_id FROM public.product_embedding_revisions "
+            "WHERE vector_write_unresolved"
+        ).fetchall() == [(services.writes[0],)]
 
 
 def test_embedded_input_is_split_and_only_bad_passage_fails(harness):
@@ -569,15 +659,21 @@ def test_late_upsert_cannot_replace_the_new_revision(harness):
     db, connect, _ = harness
     with db.transaction():
         reconcile(db, "victory", {"001": "Before"})
+    (retiring_id,) = db.execute(
+        "SELECT document_id FROM public.product_embedding_revisions"
+    ).fetchone()
     services = EmbeddingServices(db)
 
     def replace_during_upsert():
         services.before_write = None
         with connect() as other:
+            with lock_vector_document(other, retiring_id) as acquired:
+                assert not acquired
             with other.transaction():
                 reconcile(other, "victory", {"001": "After"})
             newer = EmbeddingServices(other)
             newer.rows = services.rows
+            assert not newer.cleanup(retiring_id)
             assert newer.drain().ready == 1
 
     services.before_write = replace_during_upsert
@@ -590,11 +686,64 @@ def test_late_upsert_cannot_replace_the_new_revision(harness):
     assert old[1:] == (False, "pending")
     assert new[1:] == (True, "ready")
     assert old[0] != new[0] and {old[0], new[0]} == services.rows.keys()
+    assert services.cleanup(old[0])
+    assert set(services.rows) == {new[0]}
+
+
+def test_retired_revision_with_a_timed_out_write_stays_queued_for_cleanup(harness):
+    db, connect, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"001": "Before timeout"})
+    with connect() as first:
+        services = EmbeddingServices(first, "zilliz")
+        assert services.drain().stopped_for == "ZILLIZ_UNAVAILABLE"
+    (document_id,) = services.writes
+    with db.transaction():
+        reconcile(db, "victory", {"001": None})
+    with connect() as restarted:
+        cleanup = EmbeddingServices(restarted)
+        assert not cleanup.cleanup(document_id)
+    assert db.execute(
+        "SELECT is_current, vector_write_unresolved FROM public.product_embedding_revisions "
+        "WHERE document_id=%s",
+        (document_id,),
+    ).fetchone() == (False, True)
+
+
+def test_cleanup_retries_after_a_timeout_and_after_confirmed_remote_deletion(harness, monkeypatch):
+    db, _, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"001": "Before deletion"})
+    services = EmbeddingServices(db)
+    assert services.drain().ready == 1
+    (document_id,) = services.writes
+    with db.transaction():
+        reconcile(db, "victory", {"001": None})
+    services.failure = "delete"
+    with pytest.raises(RemoteError, match="ZILLIZ_UNAVAILABLE"):
+        services.cleanup(document_id)
+    assert document_id in services.rows
+    services.failure = None
+
+    def interrupted(*args):
+        raise RuntimeError("fixture: interrupted after remote deletion")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "delete_retired_revision", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted after remote deletion"):
+            services.cleanup(document_id)
+    assert document_id not in services.rows
+    assert db.execute("SELECT document_id FROM public.product_embedding_revisions").fetchone() == (
+        document_id,
+    )
+    assert services.cleanup(document_id)
+    assert services.cleanup(document_id)
+    assert (
+        db.execute("SELECT document_id FROM public.product_embedding_revisions").fetchone() is None
+    )
 
 
 def test_restart_after_acknowledged_upsert_before_database_completion(harness, monkeypatch):
-    from ingestor.embeddings import worker
-
     db, _, _ = harness
     with db.transaction():
         reconcile(db, "victory", {"001": "Before crash"})
@@ -684,3 +833,224 @@ def test_backfill_waits_for_concurrent_publication_and_reads_the_new_catalog(har
     assert db.execute(
         "SELECT item_code,passage FROM public.product_embedding_revisions WHERE is_current"
     ).fetchall() == [("007", "Private fixture product\n60 ml")]
+
+
+def test_mixed_queue_uses_enrolled_models_and_skips_corrupt_fingerprints(harness):
+    from dataclasses import replace
+
+    from ingestor.embeddings.text import CONTRACT
+
+    db, _, _ = harness
+    custom = replace(CONTRACT, model="test/custom-embed")
+    with db.transaction():
+        reconcile(db, "victory", {"01": "Default"})
+        reconcile(db, "victory", {"02": "Custom", "03": "Corrupt"}, contract=custom)
+        db.execute(
+            "UPDATE public.product_embedding_revisions SET fingerprint=repeat('0', 64) "
+            "WHERE item_code='03'"
+        )
+
+    services = EmbeddingServices(db)
+    result = services.drain()
+
+    assert result.ready == 2
+    assert result.contract_mismatches == 1
+    assert dict(zip(services.models, services.batches, strict=True)) == {
+        CONTRACT.model: ["Default"],
+        custom.model: ["Custom"],
+    }
+    assert db.execute(
+        "SELECT item_code, status FROM public.product_embedding_revisions ORDER BY item_code"
+    ).fetchall() == [("01", "ready"), ("02", "ready"), ("03", "pending")]
+
+
+def test_backfill_dispatch_resumes_and_restarts_when_scope_or_contract_changes(harness):
+    db, connect, _ = harness
+    run = admit_run(db, ("victory",))
+    for code, title in [
+        ("01", "Milk 1"),
+        ("02", "Milk 2"),
+        ("015", "Whole bread"),
+    ]:
+        db.execute(
+            "INSERT INTO public.products "
+            "(chain_id,item_code,item_name,name_tokens,sample_count,run_id) "
+            "VALUES ('victory',%s,%s,%s,1,%s)",
+            (code, title, list(tokenize(title)), run.id),
+        )
+
+    def current():
+        return dict(
+            db.execute(
+                "SELECT item_code, document_id FROM public.product_embedding_revisions "
+                "WHERE is_current ORDER BY item_code"
+            )
+        )
+
+    def backfill(terms, revision="2", *, pages="1"):
+        return main(
+            ["embeddings-backfill", "--pages", pages, "--page-size", "1"],
+            env={
+                "DATABASE_URL": "postgresql://worker@db.test/catalog",
+                "EMBEDDING_BACKFILL_NAME_TERMS": terms,
+                "EMBEDDING_PRODUCT_FIELDS": "item_name",
+                "EMBEDDING_REVISION": revision,
+            },
+            connection_factory=connect,
+            transport=Capture(),
+        )
+
+    assert backfill("milk") == 0
+    first = current()
+    assert set(first) == {"01"}
+    assert backfill("two words") == 2
+    assert current() == first
+    assert backfill("MILK") == 0
+    selected = current()
+    assert set(selected) == {"01", "02"}
+    assert selected["01"] == first["01"]
+    assert backfill("milk") == 0  # Complete the scoped traversal.
+
+    assert backfill("bread") == 0
+    with_bread = current()
+    assert set(with_bread) == {"01", "02", "015"}
+    assert {code: with_bread[code] for code in selected} == selected
+
+    assert backfill("  ", revision="3", pages="10") == 0
+    full = current()
+    assert set(full) == set(with_bread)
+    assert not set(full.values()).intersection(with_bread.values())
+    assert backfill("", revision="4") == 0
+    assert current()["01"] != full["01"]
+    assert current()["02"] == full["02"]
+
+
+@pytest.mark.parametrize("provider_pause", [False, True])
+def test_lifecycle_runs_cleanup_retries_around_embedding(harness, provider_pause):
+    db, _, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"01": "Old milk", "02": "Discontinued", "03": "Old bread"})
+        retired = [
+            row[0]
+            for row in db.execute(
+                "SELECT document_id FROM public.product_embedding_revisions ORDER BY document_id"
+            )
+        ]
+        reconcile(db, "victory", {"01": "New milk", "02": None, "03": None})
+
+    events = []
+    failures = dict(zip(retired, (1, 2, 3), strict=True))
+    services = EmbeddingServices(db, "nvidia" if provider_pause else None)
+
+    def remote(request):
+        if request.url.path.endswith("/entities/delete"):
+            document = int(json.loads(request.content)["id"])
+            events.append(document)
+            if failures[document]:
+                failures[document] -= 1
+                return httpx.Response(503)
+        elif request.url.path == "/v1/embeddings":
+            events.append("embed")
+        return services(request)
+
+    first, second, third = retired
+    with httpx.Client(transport=httpx.MockTransport(remote)) as http:
+        result = worker.run_embedding_cycle(
+            db,
+            NvidiaEmbedder(http, "stub"),
+            ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
+            batch_size=16,
+            limit=None,
+            time_budget=60,
+        )
+
+    assert events == [first, second, third, first, second, third, "embed", second, third]
+    assert result.initial.attempted == 3
+    assert result.before_embedding.deleted == 1
+    assert result.after_embedding.attempted == 2
+    assert result.after_embedding.deleted == 1
+    assert result.cleanup_pending == 1
+    assert result.drain.ready == int(not provider_pause)
+    assert db.execute(
+        "SELECT document_id FROM public.product_embedding_revisions WHERE NOT is_current"
+    ).fetchall() == [(third,)]
+
+
+def test_lifecycle_budget_exhaustion_keeps_retired_and_pending_work(harness):
+    db, _, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"01": "Old milk"})
+        reconcile(db, "victory", {"01": "New milk"})
+    services = EmbeddingServices(db)
+    with httpx.Client(transport=httpx.MockTransport(services)) as http:
+        result = worker.run_embedding_cycle(
+            db,
+            NvidiaEmbedder(http, "stub"),
+            ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
+            batch_size=16,
+            limit=None,
+            time_budget=0,
+        )
+    assert result.initial.attempted == result.drain.claimed == 0
+    assert result.cleanup_pending == 1
+    assert db.execute(
+        "SELECT status FROM public.product_embedding_revisions WHERE is_current"
+    ).fetchone() == ("pending",)
+    assert not services.batches and not services.writes
+
+
+def test_cycle_after_refresh_and_scoped_backfill_preserves_ready_mapping(harness):
+    from ingestor.embeddings.text import CONTRACT
+    from ingestor.repository.embeddings import backfill_page
+
+    db, _, _ = harness
+    first = admit_run(db, ("victory",))
+    assert execute(harness, first.id, lambda chain, *_: FixtureProvider(chain))[0] == 0
+    db.execute(
+        "INSERT INTO public.products(chain_id,item_code,item_name,sample_count,run_id) "
+        "VALUES ('victory','000','Removed',1,%s)",
+        (first.id,),
+    )
+    with db.transaction():
+        reconcile(db, "victory", {"007": "Old product name", "000": "Removed"})
+
+    services = EmbeddingServices(db)
+    assert services.drain().ready == 2
+    assert len(services.rows) == 2
+    old_ids = set(services.rows)
+    second = admit_run(db, ("victory",))
+    assert execute(harness, second.id, lambda chain, *_: FixtureProvider(chain))[0] == 0
+
+    custom = replace(CONTRACT, model="test/custom-embed", revision=2)
+    assert backfill_page(db, 10, name_terms=("fixture",), contract=custom).registered == 1
+    assert db.execute("SELECT document_id FROM public.ready_product_embeddings").fetchall() == []
+
+    failed_once = False
+
+    def remote(request):
+        nonlocal failed_once
+        if not failed_once and request.url.path.endswith("/entities/delete"):
+            failed_once = True
+            return httpx.Response(503)
+        return services(request)
+
+    with httpx.Client(transport=httpx.MockTransport(remote)) as http:
+        result = worker.run_embedding_cycle(
+            db,
+            NvidiaEmbedder(http, "stub"),
+            ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
+            batch_size=16,
+            limit=None,
+            time_budget=60,
+        )
+
+    assert result.before_embedding.deleted == 1
+    assert result.drain.ready == 1 and result.cleanup_pending == 0
+    (replacement,) = services.rows
+    assert replacement not in old_ids
+    assert len(services.rows[replacement]["vector2048"]) == 2048
+    assert len(services.rows[replacement]["vector768"]) == 768
+    assert services.models[-1] == custom.model
+    assert db.execute(
+        "SELECT item_code, document_id FROM public.ready_product_embeddings"
+    ).fetchall() == [("007", replacement)]

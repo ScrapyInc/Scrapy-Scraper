@@ -109,6 +109,25 @@ class ZillizVectorStore:
         ):
             raise RemoteError("ZILLIZ_UPSERT_UNCONFIRMED")
 
+    def delete(self, document_id: int) -> None:
+        if not self._validated:
+            raise _schema_error()
+        result = self._request("entities/delete", id=str(document_id))
+        if (
+            not isinstance(result, dict)
+            or type(result.get("deleteCount")) is not int
+            or result["deleteCount"] not in (0, 1)
+        ):
+            raise RemoteError("ZILLIZ_DELETE_UNCONFIRMED")
+        remaining = self._request(
+            "entities/get",
+            id=[document_id],
+            outputFields=["primary_key"],
+            consistencyLevel="Strong",
+        )
+        if remaining != []:
+            raise RemoteError("ZILLIZ_DELETE_UNCONFIRMED")
+
     def row_count(self) -> int:
         data = _objects(
             self._request(

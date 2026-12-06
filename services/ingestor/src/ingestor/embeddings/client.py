@@ -8,7 +8,7 @@ from math import hypot
 import httpx
 
 from .remote import RemoteError, post_json
-from .text import CONTRACT
+from .text import CONTRACT, EmbeddingContract
 
 _ENDPOINT = "https://integrate.api.nvidia.com/v1/embeddings"
 _FLOAT32_MAX = float.fromhex("0x1.fffffep127")
@@ -20,10 +20,10 @@ class Vectors:
     short: tuple[float, ...] = field(repr=False)
 
 
-def _vectors(values: object) -> Vectors:
+def _vectors(values: object, contract: EmbeddingContract) -> Vectors:
     if (
         not isinstance(values, list)
-        or len(values) != CONTRACT.dimensions
+        or len(values) != contract.dimensions
         or any(
             type(value) not in (int, float) or not -_FLOAT32_MAX <= value <= _FLOAT32_MAX
             for value in values
@@ -31,7 +31,7 @@ def _vectors(values: object) -> Vectors:
     ):
         raise RemoteError("NVIDIA_VECTOR_INVALID")
     full = tuple(map(float, values))
-    prefix = full[: CONTRACT.short_dimensions]
+    prefix = full[: contract.short_dimensions]
     scale = max(map(abs, prefix))
     if scale == 0:
         raise RemoteError("NVIDIA_VECTOR_INVALID")
@@ -50,7 +50,9 @@ class NvidiaEmbedder:
         for batch in batched(passages, self._batch_size):
             yield from self.embed_batch(batch)
 
-    def embed_batch(self, passages: Sequence[str]) -> tuple[Vectors, ...]:
+    def embed_batch(
+        self, passages: Sequence[str], contract: EmbeddingContract = CONTRACT
+    ) -> tuple[Vectors, ...]:
         if not passages:
             return ()
         data = post_json(
@@ -58,9 +60,9 @@ class NvidiaEmbedder:
             _ENDPOINT,
             self._token,
             {
-                "model": CONTRACT.model,
-                "input_type": CONTRACT.input_type,
-                "dimensions": CONTRACT.dimensions,
+                "model": contract.model,
+                "input_type": contract.input_type,
+                "dimensions": contract.dimensions,
                 "encoding_format": "float",
                 "input": list(passages),
             },
@@ -75,5 +77,5 @@ class NvidiaEmbedder:
             index = entry.get("index")
             if type(index) is not int or not 0 <= index < len(passages) or index in indexed:
                 raise RemoteError("NVIDIA_RESPONSE_INVALID")
-            indexed[index] = _vectors(entry.get("embedding"))
+            indexed[index] = _vectors(entry.get("embedding"), contract)
         return tuple(indexed[index] for index in range(len(passages)))

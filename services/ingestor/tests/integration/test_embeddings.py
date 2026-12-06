@@ -4,11 +4,77 @@ import psycopg
 import pytest
 from psycopg.errors import InsufficientPrivilege
 
+from ingestor.repository import embeddings
 from ingestor.repository.admission import admit_run
 from ingestor.repository.embeddings import claim_due, enroll_pilot, reconcile
 from ingestor.repository.migrate import apply_migrations, load_migrations, rollback_migration
 
 ROOT = Path(__file__).resolve().parents[4]
+
+
+def test_cleanup_migration_only_allows_worker_to_remove_safe_retired_revisions(migration_db):
+    db = migration_db
+    migrations = load_migrations(ROOT)
+    apply_migrations(db, migrations[:8])
+    run = admit_run(db, ("victory",))
+    db.execute(
+        "INSERT INTO public.products (chain_id,item_code,item_name,sample_count,run_id) "
+        "VALUES ('victory','01','Milk',1,%s)",
+        (run.id,),
+    )
+    db.execute(
+        "INSERT INTO public.product_embedding_revisions "
+        "(chain_id,item_code,passage,fingerprint,is_current,status) VALUES "
+        "('victory','01','First',repeat('0',64),false,'pending'),"
+        "('victory','02','Uncertain',repeat('0',64),false,'pending'),"
+        "('victory','01','Milk',repeat('0',64),true,'ready')"
+    )
+    retired, uncertain, current = [
+        row[0]
+        for row in db.execute(
+            "SELECT document_id FROM public.product_embedding_revisions ORDER BY document_id"
+        )
+    ]
+    assert apply_migrations(db, migrations[:9]) == ("009",)
+    db.execute(
+        "UPDATE public.product_embedding_revisions SET vector_write_unresolved=true "
+        "WHERE document_id=%s",
+        (uncertain,),
+    )
+
+    with db.transaction():
+        db.execute("SET LOCAL ROLE supermarket_search")
+        assert db.execute("SELECT document_id FROM public.ready_product_embeddings").fetchall() == [
+            (current,)
+        ]
+        with pytest.raises(InsufficientPrivilege), db.transaction():
+            embeddings.delete_retired_revision(db, retired)
+
+    with db.transaction():
+        db.execute("SET LOCAL ROLE supermarket_ingestor")
+        with pytest.raises(InsufficientPrivilege), db.transaction():
+            db.execute(
+                "DELETE FROM public.product_embedding_revisions WHERE document_id=%s", (retired,)
+            )
+        assert not embeddings.delete_retired_revision(db, current)
+        assert not embeddings.delete_retired_revision(db, uncertain)
+        assert embeddings.delete_retired_revision(db, retired)
+        assert not embeddings.delete_retired_revision(db, retired)
+
+    with pytest.raises(psycopg.errors.RaiseException, match="UNRESOLVED_VECTOR_WRITES"):
+        rollback_migration(db, migrations, version="009")
+    db.execute(
+        "UPDATE public.product_embedding_revisions SET vector_write_unresolved=false "
+        "WHERE document_id=%s",
+        (uncertain,),
+    )
+    rollback_migration(db, migrations, version="009")
+    assert db.execute(
+        "SELECT to_regprocedure('public.delete_retired_embedding_revision(bigint)')"
+    ).fetchone() == (None,)
+    assert db.execute("SELECT document_id FROM public.ready_product_embeddings").fetchall() == [
+        (current,)
+    ]
 
 
 def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
@@ -42,8 +108,8 @@ def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
 
 def test_product_revisions_and_migration_preserve_catalog_contract(migration_db):
     db = migration_db
-    migrations = load_migrations(ROOT)[:7]
-    apply_migrations(db, migrations[:-1])
+    migrations = load_migrations(ROOT)
+    apply_migrations(db, migrations[:6])
     run = admit_run(db, ("victory", "rami-levy"))
     db.execute(
         "INSERT INTO public.products (chain_id,item_code,item_name,item_price,sample_count,run_id) "
@@ -56,7 +122,7 @@ def test_product_revisions_and_migration_preserve_catalog_contract(migration_db)
         return tuple(column.name for column in cursor.description), cursor.fetchall()
 
     original = catalog()
-    assert apply_migrations(db, migrations) == ("007",)
+    assert apply_migrations(db, migrations) == ("007", "008", "009", "010", "011")
     assert catalog() == original
 
     with db.transaction():
@@ -96,7 +162,8 @@ def test_product_revisions_and_migration_preserve_catalog_contract(migration_db)
     assert old == (second[0], False, "ready")
     assert new[0] not in (first[0], second[0])
     assert new[1:] == (True, "pending")
-    rollback_migration(db, migrations, version="007")
+    for version in ("011", "010", "009", "008", "007"):
+        rollback_migration(db, migrations, version=version)
     assert db.execute("SELECT to_regclass('public.ready_product_embeddings')").fetchone() == (None,)
     assert db.execute("SELECT to_regclass('public.product_embedding_revisions')").fetchone() == (
         None,
@@ -165,8 +232,37 @@ def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_
                 batch_size=16,
             )
         assert result.claimed == 0
+    rollback_migration(db, migrations, version="011")
+    rollback_migration(db, migrations, version="010")
+    rollback_migration(db, migrations, version="009")
     rollback_migration(db, migrations, version="008")
     assert db.execute("SELECT to_regclass('public.product_embedding_backfill')").fetchone() == (
         None,
     )
     assert queue_counts(db)["ready"] == 2
+
+
+def test_contract_migration_preserves_legacy_revisions_and_blocks_lossy_rollback(migration_db):
+    from dataclasses import replace
+
+    from ingestor.embeddings.text import CONTRACT, fingerprint
+
+    db = migration_db
+    migrations = load_migrations(ROOT)
+    apply_migrations(db, migrations[:9])
+    legacy_id = db.execute(
+        "INSERT INTO public.product_embedding_revisions (chain_id,item_code,passage,fingerprint) "
+        "VALUES ('victory','01','Milk',%s) RETURNING document_id",
+        (fingerprint("Milk"),),
+    ).fetchone()[0]
+    assert apply_migrations(db, migrations[:10]) == ("010",)
+    (legacy_job,) = claim_due(db, 10)
+    assert legacy_job.document_id == legacy_id
+    assert legacy_job.contract == CONTRACT
+
+    custom = replace(CONTRACT, revision=2)
+    assert reconcile(db, "victory", {"01": "Milk"}, contract=custom) == 1
+    with pytest.raises(psycopg.errors.RaiseException, match="CUSTOM_EMBEDDING_CONTRACTS_PRESENT"):
+        rollback_migration(db, migrations, version="010")
+    (custom_job,) = claim_due(db, 10)
+    assert custom_job.contract == custom

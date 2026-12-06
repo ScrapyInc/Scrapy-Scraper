@@ -9,13 +9,13 @@ There is no always-on worker/server or workflow-global concurrency cancellation.
 ## Required setup
 
 Add the existing direct connection string as the repository Actions secret
-`DATABASE_URL`. It is injected into the refresh step's process environment only.
+`DATABASE_URL`. It is injected into the steps that connect to PostgreSQL.
 CI and source-only probes do not receive it. No workflow reads, uploads or creates
 an `.env` file. No separate migration URL or CI password secret is required.
 
 Add a second repository Actions secret, `DATABASE_CA_CERT`, containing the entire
-downloaded PEM certificate including BEGIN/END CERTIFICATE lines. The refresh
-step requires this secret, writes it without logging to `Temp/database-ca.crt`
+downloaded PEM certificate including BEGIN/END CERTIFICATE lines. Database-connected
+steps write it without logging to `Temp/database-ca.crt`
 with restricted file permissions, validates its PEM format, and sets
 `DATABASE_SSLROOTCERT` to that path. The file is removed on step exit; probe/CI
 steps receive neither database secret. Local CLI `.env` bootstrap does not
@@ -57,8 +57,9 @@ request, not an automatic retry that might overlap the original worker.
 An admitted run proceeds through the regular worker: single claim, dedicated
 heartbeat connection, sequential physical-branch sampling, full validation,
 aggregation and fenced atomic publication. Carrefour stays deferred.
-The 45-minute job timeout includes checkout/setup. Hard kills may prevent teardown;
-five-minute lease expiry and later admission/status reconciliation recover them.
+The ingestion job has a 30-minute timeout including checkout and setup. The
+worker has a 25-minute processing deadline. After a hard stop, lease expiry
+and admission or status reconciliation recover unfinished ingestion.
 
 ## Manual refresh and probe
 
@@ -144,22 +145,32 @@ An overlapping active run fails admission safely; no operator UUID is needed.
 
 ### Embedding drain
 
-The refresh workflow can drain committed embedding work after a catalog
-publication. Configure the embedding settings in the
-[configuration guide](configuration.md#embedding-services) and set the repository
-variable EMBEDDING_DRAIN_AFTER_REFRESH to 1 after the collection and ID range are
-verified. Store NVIDIA_NIM_KEY, ZILLIZ_URI, and ZILLIZ_TOKEN as Actions secrets.
-Set ZILLIZ_COLLECTION and any EMBEDDING_BATCH_SIZE override as repository
-variables or secrets. If both are set, the variable takes precedence. A failed
-drain is reported in embedding events and the catalog refresh keeps its own
-outcome.
+The scheduled and manual refresh paths use a separate 180-minute job to clean
+retired vectors and process the committed embedding queue after ingestion ends.
+Dispatch `embeddings-drain` to run the same job on its own. The hosted job
+processes due batches for up to 10,200 seconds, with time left in the job for
+setup and shutdown. The first two cleanup passes run before embedding, and the
+last pass retries remaining delete failures. The job summary logs the phase
+counts and how many retired revisions are still pending.
 
-Dispatch the workflow in embeddings-drain mode to retry due work, or run
-python -m ingestor.cli embeddings-drain locally with the same environment.
-The command claims at most 128 jobs by default, accepts --limit from 1 to 1000,
-and checks a 60-second time budget between calls. In-flight calls are bounded
-by request timeouts. Publication remains subject to its 45-minute deadline.
-The workflow allows two additional minutes for the drain.
+Store `NVIDIA_NIM_KEY`, `ZILLIZ_URI`, and `ZILLIZ_TOKEN` as Actions secrets.
+Set `ZILLIZ_COLLECTION` and any `EMBEDDING_BATCH_SIZE` override as repository
+variables or secrets. Variables take precedence where both are set. The refresh
+workflow and CI read the repository's embedding model, fields, revision, run
+lease, and heartbeat settings. Review the
+[embedding configuration](configuration.md#embedding-services) before rollout.
+
+Dispatch `embeddings-backfill` to enroll a bounded set of pages using the
+configured name terms and contract. Repeat until enrollment reports completion.
+Run `embeddings-drain` to process that work. Backfill enrollment uses its own
+manual mode. To resume locally, run `python -m ingestor.cli embeddings-drain`.
+The local command defaults to 128 claims and 60 seconds.
+
+Dispatch `embeddings-backfill-by-name` with a comma-separated `name_terms` input
+to enroll and embed only products matching any of those whole name tokens. This
+mode uses the same filtered path as the local CLI and leaves other queued
+revisions alone. Repeat the dispatch with the same terms to resume unfinished
+matches.
 
 An expired lease makes a job claimable again. The same document ID is reused
 after an ambiguous upsert or a crash before the ready update. Transient service

@@ -36,6 +36,9 @@ def test_required_database_error_is_sanitized(capsys):
         ["probe", "--chains", "secret-unknown-chain"],
         ["probe", "--max-branches", "0"],
         ["probe", "--max-branches", "4"],
+        ["embeddings-backfill-by-name", "--name-terms", "secret-two words"],
+        ["embeddings-backfill-by-name", "--name-terms", ","],
+        ["embeddings-backfill-by-name", "--dry-run"],
     ],
 )
 def test_invalid_command_arguments_never_echo_values(args, capsys):
@@ -121,8 +124,8 @@ def test_embeddings_drain_dispatches_with_bootstrapped_configuration(monkeypatch
 
     calls = []
 
-    def drain(connect, env, batch_size, logger, *, limit):
-        calls.append((connect, env, batch_size, limit))
+    def drain(connect, env, batch_size, logger, *, limit, time_budget):
+        calls.append((connect, env, batch_size, limit, time_budget))
         return 1
 
     monkeypatch.setattr(cli, "run_embedding_drain", drain)
@@ -131,7 +134,16 @@ def test_embeddings_drain_dispatches_with_bootstrapped_configuration(monkeypatch
         cli.main(["embeddings-drain", "--limit", "12"], env=env, connection_factory=object()) == 1
     )
     assert len(calls) == 1
-    assert calls[0][1:] == (env, 8, 12)
+    assert calls[0][1:] == (env, 8, 12, 60)
+    assert (
+        cli.main(
+            ["embeddings-drain", "--all-due", "--time-budget-seconds", "10200"],
+            env=env,
+            connection_factory=object(),
+        )
+        == 1
+    )
+    assert calls[-1][1:] == (env, 8, None, 10200)
 
 
 def test_after_refresh_drain_is_opt_in(monkeypatch):
@@ -163,8 +175,8 @@ def test_backfill_dispatches_without_remote_credentials(monkeypatch):
 
     calls = []
 
-    def backfill(connect, logger, *, pages, page_size, restart):
-        calls.append((pages, page_size, restart))
+    def backfill(connect, logger, *, pages, page_size, restart, embedding):
+        calls.append((pages, page_size, restart, embedding.name_terms))
         return 0
 
     monkeypatch.setattr(cli, "run_embedding_backfill", backfill)
@@ -176,4 +188,4 @@ def test_backfill_dispatches_without_remote_credentials(monkeypatch):
         )
         == 0
     )
-    assert calls == [(2, 10, True)]
+    assert calls == [(2, 10, True, ())]

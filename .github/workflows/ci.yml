@@ -59,6 +59,15 @@ jobs:
           Temp/bin/actionlint -color
           .venv312/bin/python -m ruff check services/ingestor
           .venv312/bin/python -m ruff format --check services/ingestor
+      - name: Validate repository configuration
+        env:
+          EMBEDDING_MODEL: ${{ vars.EMBEDDING_MODEL || 'nvidia/nemotron-3.5-embed-8b' }}
+          EMBEDDING_PRODUCT_FIELDS: ${{ vars.EMBEDDING_PRODUCT_FIELDS || 'item_name,manufacture_name,manufacture_item_description,quantity,unit_qty' }}
+          EMBEDDING_REVISION: ${{ vars.EMBEDDING_REVISION || '1' }}
+          EMBEDDING_BACKFILL_NAME_TERMS: ${{ vars.EMBEDDING_BACKFILL_NAME_TERMS }}
+          RUN_LEASE_SECONDS: ${{ vars.RUN_LEASE_SECONDS || '300' }}
+          HEARTBEAT_SECONDS: ${{ vars.HEARTBEAT_SECONDS || '30' }}
+        run: .venv312/bin/python -c 'from ingestor.config import load_settings; load_settings()'
       - name: Start isolated PostgreSQL
         run: |
           mkdir -p Temp/pg-test

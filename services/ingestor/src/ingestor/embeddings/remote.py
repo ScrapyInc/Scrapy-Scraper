@@ -8,10 +8,20 @@ import httpx
 
 
 class RemoteError(Exception):
-    def __init__(self, code: str, *, kind: str = "retry", retry_after: float = 0):
+    def __init__(
+        self,
+        code: str,
+        *,
+        kind: str = "retry",
+        retry_after: float = 0,
+        http_status: int | None = None,
+        transport_error: str | None = None,
+    ):
         super().__init__(code)
         self.kind = kind
         self.retry_after = retry_after
+        self.http_status = http_status
+        self.transport_error = transport_error
 
 
 def retry_after_seconds(value: str) -> float:
@@ -30,13 +40,13 @@ def retry_after_seconds(value: str) -> float:
 def post_json(client: httpx.Client, url: str, token: str, payload: dict, service: str) -> dict:
     try:
         response = client.post(url, headers={"Authorization": f"Bearer {token}"}, json=payload)
-    except httpx.HTTPError:
-        raise RemoteError(f"{service}_UNAVAILABLE") from None
+    except httpx.HTTPError as error:
+        raise RemoteError(f"{service}_UNAVAILABLE", transport_error=type(error).__name__) from None
 
     status = response.status_code
     if status >= 500 or status in (408, 425, 429):
         delay = retry_after_seconds(response.headers.get("Retry-After", ""))
-        raise RemoteError(f"{service}_UNAVAILABLE", retry_after=delay)
+        raise RemoteError(f"{service}_UNAVAILABLE", retry_after=delay, http_status=status)
     if status in (401, 403):
         raise RemoteError(f"{service}_AUTH", kind="pause")
     if status in (400, 413, 422):

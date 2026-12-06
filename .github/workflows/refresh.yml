@@ -6,11 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Refresh, run or resume embeddings, or run a source-only probe/pilot
+        description: Refresh, drain or enroll embeddings, or run a pilot or probe
         type: choice
         options:
           - refresh
           - embeddings-drain
+          - embeddings-backfill
+          - embeddings-backfill-by-name
           - embeddings-pilot
           - probe
           - pilot
@@ -20,55 +22,72 @@ on:
         description: Optional API-admitted run ID; leave blank for a full refresh
         type: string
         required: false
+      name_terms:
+        description: Comma-separated whole product-name tokens for embeddings-backfill-by-name
+        type: string
+        required: false
 permissions:
   contents: read
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  TEMP: ${{ github.workspace }}/Temp
+  TMP: ${{ github.workspace }}/Temp
+  TMPDIR: ${{ github.workspace }}/Temp
+  UV_CACHE_DIR: ${{ github.workspace }}/Temp/uv-cache
+  UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/.runtime/python
+  UV_PYTHON_BIN_DIR: ${{ github.workspace }}/.runtime/bin
+  UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv312
+  LOG_ENV: production
+  LOG_PROVIDER: console
+  LOG_LEVEL: info
+  EMBEDDING_MODEL: ${{ vars.EMBEDDING_MODEL || 'nvidia/nemotron-3.5-embed-8b' }}
+  EMBEDDING_PRODUCT_FIELDS: ${{ vars.EMBEDDING_PRODUCT_FIELDS || 'item_name,manufacture_name,manufacture_item_description,quantity,unit_qty' }}
+  EMBEDDING_REVISION: ${{ vars.EMBEDDING_REVISION || '1' }}
+  RUN_LEASE_SECONDS: ${{ vars.RUN_LEASE_SECONDS || '300' }}
+  HEARTBEAT_SECONDS: ${{ vars.HEARTBEAT_SECONDS || '30' }}
 jobs:
   refresh:
+    if: github.event_name == 'schedule' || inputs.mode == 'refresh'
     runs-on: ubuntu-24.04
-    timeout-minutes: 47
-    concurrency:
-      group: ${{ inputs.mode == 'embeddings-pilot' && 'product-embeddings-pilot' || github.run_id }}
-      cancel-in-progress: false
+    timeout-minutes: 30
     env:
-      PYTHONDONTWRITEBYTECODE: '1'
-      TEMP: ${{ github.workspace }}/Temp
-      TMP: ${{ github.workspace }}/Temp
-      TMPDIR: ${{ github.workspace }}/Temp
-      UV_CACHE_DIR: ${{ github.workspace }}/Temp/uv-cache
-      UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/.runtime/python
-      UV_PYTHON_BIN_DIR: ${{ github.workspace }}/.runtime/bin
-      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv312
-      LOG_ENV: production
-      LOG_PROVIDER: console
-      LOG_LEVEL: info
       RUN_MODE: ${{ github.event_name == 'schedule' && 'scheduled' || inputs.mode }}
       AUTHORIZED_RUN_ID: ${{ inputs.run_id }}
+      RUN_TIMEOUT_MINUTES: '25'
+      EMBEDDING_DRAIN_AFTER_REFRESH: '0'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Validate invocation
-        shell: bash
-        run: |
-          case "$GITHUB_EVENT_NAME:$RUN_MODE" in
-            schedule:scheduled|workflow_dispatch:probe|workflow_dispatch:pilot) ;;
-            workflow_dispatch:refresh|workflow_dispatch:embeddings-drain|workflow_dispatch:embeddings-pilot) ;;
-            *) echo 'Unsupported workflow mode' >&2; exit 2 ;;
-          esac
       - uses: ./.github/actions/setup-ingestor
-      - name: Bounded source diagnostic
-        if: env.RUN_MODE == 'probe'
-        run: .venv312/bin/python -m ingestor.cli probe --max-branches 1
-      - name: Production collection pilot without database access
-        if: env.RUN_MODE == 'pilot'
-        run: .venv312/bin/python -m ingestor.cli pilot
-      - name: Refresh catalog or run embedding work
-        if: env.RUN_MODE == 'refresh' || env.RUN_MODE == 'scheduled' || env.RUN_MODE == 'embeddings-drain' || env.RUN_MODE == 'embeddings-pilot'
+      - name: Run catalog ingestion
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
           DATABASE_SSLROOTCERT: Temp/database-ca.crt
-          EMBEDDING_DRAIN_AFTER_REFRESH: ${{ vars.EMBEDDING_DRAIN_AFTER_REFRESH }}
+        shell: bash
+        run: |
+          command=(.venv312/bin/python -m ingestor.cli "$RUN_MODE")
+          if [[ "$RUN_MODE" == refresh && -n "$AUTHORIZED_RUN_ID" ]]; then
+            command+=(--run-id "$AUTHORIZED_RUN_ID")
+          fi
+          bash .github/scripts/with-database-ca.sh "${command[@]}"
+
+  embeddings:
+    needs: refresh
+    if: ${{ always() && (github.event_name == 'schedule' || inputs.mode == 'refresh' || inputs.mode == 'embeddings-drain') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ingestor
+      - name: Clean retired vectors and embed due products
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
+          DATABASE_SSLROOTCERT: Temp/database-ca.crt
           EMBEDDING_BATCH_SIZE: ${{ vars.EMBEDDING_BATCH_SIZE || secrets.EMBEDDING_BATCH_SIZE || '16' }}
           NVIDIA_NIM_KEY: ${{ secrets.NVIDIA_NIM_KEY }}
           ZILLIZ_URI: ${{ secrets.ZILLIZ_URI }}
@@ -76,30 +95,56 @@ jobs:
           ZILLIZ_COLLECTION: ${{ vars.ZILLIZ_COLLECTION || secrets.ZILLIZ_COLLECTION }}
         shell: bash
         run: |
-          set -euo pipefail
-          if [[ -z "$DATABASE_CA_CERT" ]]; then
-            echo 'Missing DATABASE_CA_CERT repository secret' >&2
-            exit 2
+          bash .github/scripts/with-database-ca.sh .venv312/bin/python -m ingestor.cli \
+            embeddings-drain --all-due --time-budget-seconds 10200
+
+  maintenance:
+    if: inputs.mode == 'probe' || inputs.mode == 'pilot' || inputs.mode == 'embeddings-backfill' || inputs.mode == 'embeddings-backfill-by-name' || inputs.mode == 'embeddings-pilot'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.mode == 'embeddings-backfill-by-name' && 180 || 47 }}
+    concurrency:
+      group: ${{ (inputs.mode == 'embeddings-pilot' || inputs.mode == 'embeddings-backfill-by-name') && 'product-embeddings-pilot' || github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ingestor
+      - name: Bounded source diagnostic
+        if: inputs.mode == 'probe'
+        run: .venv312/bin/python -m ingestor.cli probe --max-branches 1
+      - name: Production collection pilot without database access
+        if: inputs.mode == 'pilot'
+        run: .venv312/bin/python -m ingestor.cli pilot
+      - name: Enroll the configured backfill selection
+        if: inputs.mode == 'embeddings-backfill'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
+          DATABASE_SSLROOTCERT: Temp/database-ca.crt
+          EMBEDDING_BACKFILL_NAME_TERMS: ${{ vars.EMBEDDING_BACKFILL_NAME_TERMS }}
+        shell: bash
+        run: |
+          bash .github/scripts/with-database-ca.sh .venv312/bin/python -m ingestor.cli \
+            embeddings-backfill
+      - name: Run the embedding pilot or embed selected product names
+        if: inputs.mode == 'embeddings-pilot' || inputs.mode == 'embeddings-backfill-by-name'
+        env:
+          EMBEDDING_MODE: ${{ inputs.mode }}
+          EMBEDDING_NAME_TERMS: ${{ inputs.name_terms }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
+          DATABASE_SSLROOTCERT: Temp/database-ca.crt
+          EMBEDDING_BATCH_SIZE: ${{ vars.EMBEDDING_BATCH_SIZE || secrets.EMBEDDING_BATCH_SIZE || '16' }}
+          NVIDIA_NIM_KEY: ${{ secrets.NVIDIA_NIM_KEY }}
+          ZILLIZ_URI: ${{ secrets.ZILLIZ_URI }}
+          ZILLIZ_TOKEN: ${{ secrets.ZILLIZ_TOKEN }}
+          ZILLIZ_COLLECTION: ${{ vars.ZILLIZ_COLLECTION || secrets.ZILLIZ_COLLECTION }}
+        shell: bash
+        run: |
+          if [[ "$EMBEDDING_MODE" == embeddings-backfill-by-name ]]; then
+            bash .github/scripts/with-database-ca.sh .venv312/bin/python -m ingestor.cli \
+              embeddings-backfill-by-name --name-terms="$EMBEDDING_NAME_TERMS"
+          else
+            bash .github/scripts/with-database-ca.sh .venv312/bin/python -m ingestor.embeddings.pilot
           fi
-          mkdir -p Temp
-          umask 077
-          trap 'rm -f -- Temp/database-ca.crt' EXIT
-          printf '%s\n' "$DATABASE_CA_CERT" > "$DATABASE_SSLROOTCERT"
-          unset DATABASE_CA_CERT
-          if ! openssl x509 -in "$DATABASE_SSLROOTCERT" -noout >/dev/null 2>&1; then
-            echo 'DATABASE_CA_CERT must contain a PEM certificate' >&2
-            exit 2
-          fi
-          case "$RUN_MODE" in
-            embeddings-drain) .venv312/bin/python -m ingestor.cli embeddings-drain ;;
-            embeddings-pilot) .venv312/bin/python -m ingestor.embeddings.pilot ;;
-            scheduled) .venv312/bin/python -m ingestor.cli scheduled ;;
-            refresh)
-              if [[ -n "$AUTHORIZED_RUN_ID" ]]; then
-                .venv312/bin/python -m ingestor.cli refresh --run-id "$AUTHORIZED_RUN_ID"
-              else
-                .venv312/bin/python -m ingestor.cli refresh
-              fi
-              ;;
-            *) exit 2 ;;
-          esac

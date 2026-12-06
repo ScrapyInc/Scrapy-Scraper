@@ -1,6 +1,48 @@
 import pytest
 
-from ingestor.config import ConfigurationError, load_settings
+from ingestor.config import ConfigurationError, load_embedding_settings, load_settings
+from ingestor.embeddings.text import CONTRACT
+
+
+def test_embedding_settings_default_to_the_existing_contract_and_full_backfill():
+    settings = load_embedding_settings({})
+    assert settings.contract == CONTRACT
+    assert settings.name_terms == ()
+
+
+def test_embedding_settings_preserve_field_order_and_normalize_whole_words():
+    settings = load_embedding_settings(
+        {
+            "EMBEDDING_MODEL": " nvidia/another-model ",
+            "EMBEDDING_PRODUCT_FIELDS": "unit_qty, item_name",
+            "EMBEDDING_REVISION": "2",
+            "EMBEDDING_BACKFILL_NAME_TERMS": "Milk, חלב, MILK",
+        }
+    )
+    assert settings.contract.model == "nvidia/another-model"
+    assert settings.contract.product_fields == ("unit_qty", "item_name")
+    assert settings.contract.revision == 2
+    assert settings.name_terms == ("milk", "חלב")
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("EMBEDDING_MODEL", ""),
+        ("EMBEDDING_MODEL", "https://example.test/model"),
+        ("EMBEDDING_PRODUCT_FIELDS", ""),
+        ("EMBEDDING_PRODUCT_FIELDS", "item_name,"),
+        ("EMBEDDING_PRODUCT_FIELDS", "item_name,item_name"),
+        ("EMBEDDING_PRODUCT_FIELDS", "item_name,item_price"),
+        ("EMBEDDING_REVISION", "0"),
+        ("EMBEDDING_REVISION", "1.5"),
+        ("EMBEDDING_BACKFILL_NAME_TERMS", "whole milk"),
+        ("EMBEDDING_BACKFILL_NAME_TERMS", "milk,"),
+    ],
+)
+def test_invalid_embedding_settings_report_the_setting(name, value):
+    with pytest.raises(ConfigurationError, match=name):
+        load_embedding_settings({name: value})
 
 
 def test_defaults_are_spec_defaults_without_database_requirement():

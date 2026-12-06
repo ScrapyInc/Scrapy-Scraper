@@ -4,6 +4,7 @@ from collections.abc import Callable
 
 import psycopg
 
+from ..config import EmbeddingSettings
 from ..logging.types import Logger
 from ..repository.embeddings import backfill_page, queue_counts
 
@@ -15,12 +16,19 @@ def run_embedding_backfill(
     pages: int,
     page_size: int,
     restart: bool = False,
+    embedding: EmbeddingSettings,
 ) -> int:
     scanned = eligible = registered = 0
     try:
         with connect() as connection:
             for index in range(pages):
-                page = backfill_page(connection, page_size, restart=restart and index == 0)
+                page = backfill_page(
+                    connection,
+                    page_size,
+                    restart=restart and index == 0,
+                    name_terms=embedding.name_terms,
+                    contract=embedding.contract,
+                )
                 scanned += page.scanned
                 eligible += page.eligible
                 registered += page.registered
