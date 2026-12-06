@@ -436,3 +436,12 @@ configured feed and provider binding. The publisher compares the resolved feed
 country with the persisted chain country inside the publication transaction. It
 aborts before replacing products if the two disagree. Rolling back migration 013
 requires all retained refresh runs to use the legacy chain IDs.
+
+Apply the schema through migration 013, deploy the country-writing scraper, and
+complete the batched backfill before applying migration 014. The migration
+runner applies every pending file, so use the commit ending at migration 013 for
+the expansion release. After older writers stop, migration 014 fills any
+remaining null product countries from their chain and aborts with per-chain
+counts when it finds conflicts. It then requires both columns and enforces
+chain/country agreement with a foreign key. Its rollback removes the new
+constraints and retains stored country values.

@@ -576,8 +576,8 @@ def test_filtered_backfill_only_sends_matching_names_and_resumes(harness, monkey
     ):
         db.execute(
             "INSERT INTO public.products (chain_id,item_code,item_name,"
-            "manufacture_item_description,name_tokens,sample_count,run_id) "
-            "VALUES ('victory',%s,%s,%s,%s,1,%s)",
+            "manufacture_item_description,name_tokens,sample_count,run_id,country_code) "
+            "VALUES ('victory',%s,%s,%s,%s,1,%s,'IL')",
             (item_code, title, description, list(tokenize(title)), run.id),
         )
     with db.transaction():
@@ -857,8 +857,9 @@ def test_backfill_waits_for_concurrent_publication_and_reads_the_new_catalog(har
     with db.transaction():
         db.execute("UPDATE public.products SET item_name='Old description' WHERE item_code='007'")
         db.execute(
-            "INSERT INTO public.products(chain_id,item_code,item_name,sample_count,run_id) "
-            "VALUES ('victory','000','Removed',1,%s)",
+            "INSERT INTO public.products "
+            "(chain_id,item_code,item_name,sample_count,run_id,country_code) "
+            "VALUES ('victory','000','Removed',1,%s,'IL')",
             (initial.id,),
         )
         reconcile(db, "victory", {"007": "Old description", "000": "Removed"})
@@ -936,8 +937,8 @@ def test_backfill_dispatch_resumes_and_restarts_when_scope_or_contract_changes(h
     ]:
         db.execute(
             "INSERT INTO public.products "
-            "(chain_id,item_code,item_name,name_tokens,sample_count,run_id) "
-            "VALUES ('victory',%s,%s,%s,1,%s)",
+            "(chain_id,item_code,item_name,name_tokens,sample_count,run_id,country_code) "
+            "VALUES ('victory',%s,%s,%s,1,%s,'IL')",
             (code, title, list(tokenize(title)), run.id),
         )
 
@@ -1069,8 +1070,9 @@ def test_cycle_after_refresh_and_scoped_backfill_preserves_ready_mapping(harness
     first = admit_run(db, ("victory",))
     assert execute(harness, first.id, lambda chain, *_: FixtureProvider(chain))[0] == 0
     db.execute(
-        "INSERT INTO public.products(chain_id,item_code,item_name,sample_count,run_id) "
-        "VALUES ('victory','000','Removed',1,%s)",
+        "INSERT INTO public.products "
+        "(chain_id,item_code,item_name,sample_count,run_id,country_code) "
+        "VALUES ('victory','000','Removed',1,%s,'IL')",
         (first.id,),
     )
     with db.transaction():

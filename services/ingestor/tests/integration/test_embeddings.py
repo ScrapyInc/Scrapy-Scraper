@@ -82,15 +82,17 @@ def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
     apply_migrations(db, load_migrations(ROOT))
     run = admit_run(db, ("victory",))
     db.execute(
-        "INSERT INTO public.products (chain_id,item_code,item_name,sample_count,run_id) "
-        "VALUES ('victory','01','Milk',1,%s)",
+        "INSERT INTO public.products "
+        "(chain_id,item_code,item_name,sample_count,run_id,country_code) "
+        "VALUES ('victory','01','Milk',1,%s,'IL')",
         (run.id,),
     )
     with pytest.raises(ValueError, match="COHORT_UNAVAILABLE"):
         enroll_pilot(db)
     db.execute(
-        "INSERT INTO public.products (chain_id,item_code,item_name,sample_count,run_id) "
-        "VALUES ('victory','02',' Milk ',1,%s),('victory','03',' ',1,%s)",
+        "INSERT INTO public.products "
+        "(chain_id,item_code,item_name,sample_count,run_id,country_code) "
+        "VALUES ('victory','02',' Milk ',1,%s,'IL'),('victory','03',' ',1,%s,'IL')",
         (run.id, run.id),
     )
     cohort, pair = enroll_pilot(db)

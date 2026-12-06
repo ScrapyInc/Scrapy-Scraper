@@ -22,7 +22,7 @@ def seed_run(db):
 def insert_product(db, run_id, *, code="001234", price="10.9000", sample_count=1):
     db.execute(
         "INSERT INTO public.products(chain_id,item_code,item_name,item_price,b_is_weighted,"
-        "sample_count,run_id) VALUES ('rami-levy',%s,'Example',%s,'0',%s,%s)",
+        "sample_count,run_id,country_code) VALUES ('rami-levy',%s,'Example',%s,'0',%s,%s,'IL')",
         (code, price, sample_count, run_id),
     )
 
