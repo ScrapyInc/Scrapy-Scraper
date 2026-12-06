@@ -56,10 +56,13 @@ def run_filtered_backfill(
             logger.info("embeddings.filtered_started", "Filtered backfill started", **before)
             stopped_for = None
             saved = 0
-            with httpx.Client(timeout=10, trust_env=False) as http:
-                embedder = NvidiaEmbedder(http, settings.nvidia_api_key, batch_size)
+            with (
+                httpx.Client(timeout=httpx.Timeout(10, read=60), trust_env=False) as nvidia,
+                httpx.Client(timeout=10, trust_env=False) as zilliz,
+            ):
+                embedder = NvidiaEmbedder(nvidia, settings.nvidia_api_key, batch_size)
                 store = ZillizVectorStore(
-                    http, settings.zilliz_uri, settings.zilliz_token, settings.zilliz_collection
+                    zilliz, settings.zilliz_uri, settings.zilliz_token, settings.zilliz_collection
                 )
                 for documents in _matching_pages(connection, name_terms, contract):
                     result = drain(
