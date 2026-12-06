@@ -1,7 +1,8 @@
 """Reconcile product-scoped embedding revisions inside a catalog transaction."""
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -84,6 +85,30 @@ def delete_retired_revision(connection: psycopg.Connection, document_id: int) ->
     return row == (True,)
 
 
+@contextmanager
+def lock_vector_document(connection: psycopg.Connection, document_id: int) -> Iterator[bool]:
+    """Keep writes and deletes exclusive without holding a database transaction over HTTP."""
+    _require_idle(connection)
+    acquired = connection.execute(
+        "SELECT pg_try_advisory_lock(%s::bigint)", (document_id,)
+    ).fetchone() == (True,)
+    try:
+        yield acquired
+    finally:
+        if acquired and not connection.closed:
+            connection.execute("SELECT pg_advisory_unlock(%s::bigint)", (document_id,))
+
+
+def revision_is_deletable(connection: psycopg.Connection, document_id: int) -> bool | None:
+    """Return None if the revision has already been removed."""
+    row = connection.execute(
+        "SELECT NOT is_current AND NOT vector_write_unresolved "
+        "FROM public.product_embedding_revisions WHERE document_id=%s",
+        (document_id,),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 @dataclass(frozen=True, slots=True)
 class ClaimedEmbedding:
     document_id: int
@@ -91,6 +116,41 @@ class ClaimedEmbedding:
     fingerprint: str
     attempts: int
     token: UUID = field(repr=False)
+
+
+def begin_vector_write(connection: psycopg.Connection, job: ClaimedEmbedding) -> bool | None:
+    """Commit the write marker, returning its previous value or None for a stale claim."""
+    _require_idle(connection)
+    with connection.transaction():
+        _timeouts(connection)
+        row = connection.execute(
+            """
+            SELECT vector_write_unresolved FROM public.product_embedding_revisions
+            WHERE document_id=%s AND is_current AND status='pending'
+              AND lease_token=%s AND lease_expires_at > clock_timestamp()
+            FOR UPDATE
+            """,
+            (job.document_id, job.token),
+        ).fetchone()
+        if row is None:
+            return None
+        connection.execute(
+            "UPDATE public.product_embedding_revisions SET vector_write_unresolved=true "
+            "WHERE document_id=%s",
+            (job.document_id,),
+        )
+        return row[0]
+
+
+def confirm_vector_write(connection: psycopg.Connection, document_id: int) -> None:
+    _require_idle(connection)
+    with connection.transaction():
+        _timeouts(connection)
+        connection.execute(
+            "UPDATE public.product_embedding_revisions SET vector_write_unresolved=false "
+            "WHERE document_id=%s",
+            (document_id,),
+        )
 
 
 def claim_due(

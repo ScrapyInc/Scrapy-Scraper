@@ -24,6 +24,7 @@ class CollectionStub:
         self.metric = "COSINE"
         self.short_dim = "768"
         self.write_error = 0
+        self.ignore_delete = False
 
     def __call__(self, request):
         assert request.headers["Authorization"] == "Bearer fake-zilliz-secret"
@@ -68,12 +69,20 @@ class CollectionStub:
             data = [{"count(*)": len(self.rows)}]
         elif route == "entities/get":
             assert payload["consistencyLevel"] == "Strong"
-            assert set(payload["outputFields"]) == {"primary_key", "vector2048", "vector768"}
-            data = [self.rows[key] for key in payload["id"] if key in self.rows]
+            data = [
+                {field: self.rows[key][field] for field in payload["outputFields"]}
+                for key in payload["id"]
+                if key in self.rows
+            ]
         elif self.write_error:
             return httpx.Response(
                 200, json={"code": self.write_error, "message": "private payload"}
             )
+        elif route == "entities/delete":
+            assert set(payload) == {"id"}
+            document_id = int(payload["id"])
+            removed = None if self.ignore_delete else self.rows.pop(document_id, None)
+            data = {"deleteCount": int(removed is not None)}
         else:
             assert route == "entities/upsert"
             (row,) = payload["data"]
@@ -123,6 +132,23 @@ def test_pilot_verifies_count_and_both_dimensions_with_strong_reads(stub_store):
     assert store.row_count() == 2
     assert store.verify_documents(ids)
     assert not store.verify_documents((ids[0], ids[1] + 1))
+
+
+def test_delete_confirms_only_the_target_id_is_absent(stub_store):
+    stub, store = stub_store
+    retired, current = 2**52, 2**52 + 1
+    with pytest.raises(RemoteError, match="ZILLIZ_SCHEMA_MISMATCH"):
+        store.delete(retired)
+    store.validate_schema()
+    for document_id in (retired, current):
+        store.upsert(document_id, Vectors((1.0,) * 2048, (0.5,) * 768))
+    stub.ignore_delete = True
+    with pytest.raises(RemoteError, match="ZILLIZ_DELETE_UNCONFIRMED"):
+        store.delete(retired)
+    stub.ignore_delete = False
+    store.delete(retired)
+    store.delete(retired)
+    assert set(stub.rows) == {current}
 
 
 @pytest.mark.parametrize(

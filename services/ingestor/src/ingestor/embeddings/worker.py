@@ -10,7 +10,16 @@ import psycopg
 
 from ..config import ConfigurationError, load_embedding_service_settings
 from ..logging.types import Logger
-from ..repository.embeddings import ClaimedEmbedding, claim_due, finish_claim
+from ..repository.embeddings import (
+    ClaimedEmbedding,
+    begin_vector_write,
+    claim_due,
+    confirm_vector_write,
+    delete_retired_revision,
+    finish_claim,
+    lock_vector_document,
+    revision_is_deletable,
+)
 from .client import NvidiaEmbedder, Vectors
 from .remote import RemoteError
 from .text import fingerprint
@@ -58,6 +67,21 @@ def _retry_delay(job: ClaimedEmbedding, error: RemoteError) -> float:
     return max(uniform(delay / 2, delay), min(error.retry_after, 3_155_760_000))
 
 
+def cleanup_retired_vector(
+    connection: psycopg.Connection, vector_store: ZillizVectorStore, document_id: int
+) -> bool:
+    with lock_vector_document(connection, document_id) as acquired:
+        if not acquired:
+            return False
+        deletable = revision_is_deletable(connection, document_id)
+        if deletable is None:
+            return True
+        if not deletable:
+            return False
+        vector_store.delete(document_id)
+        return delete_retired_revision(connection, document_id)
+
+
 def drain(
     connection: psycopg.Connection,
     embedder: NvidiaEmbedder,
@@ -87,6 +111,21 @@ def drain(
         else:
             result.retry += 1
 
+    def save_vector(job: ClaimedEmbedding, vectors: Vectors) -> None:
+        with lock_vector_document(connection, job.document_id) as acquired:
+            if not acquired:
+                finish(job, "pending", delay=1)
+                return
+            unresolved = begin_vector_write(connection, job)
+            if unresolved is None:
+                result.stale += 1
+                return
+            vector_store.upsert(job.document_id, vectors)
+            # A successful retry cannot settle an earlier unknown write.
+            if not unresolved:
+                confirm_vector_write(connection, job.document_id)
+            finish(job, "ready")
+
     while result.claimed < limit:
         outstanding: dict[int, ClaimedEmbedding] = {}
         try:
@@ -108,8 +147,7 @@ def drain(
                 if vectors is None:
                     finish(job, "failed")
                 else:
-                    vector_store.upsert(job.document_id, vectors)
-                    finish(job, "ready")
+                    save_vector(job, vectors)
                 del outstanding[job.document_id]
         except _DrainBudgetReached:
             for job in outstanding.values():

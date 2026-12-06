@@ -105,10 +105,11 @@ No production migration is implied by merging documentation.
 
 ## Product embedding enrollment and drain
 
-Apply migrations 007 and 008 before running a refresh on this version.
+Apply migrations 007 through 009 before running embedding work.
 Migration 007 holds revisions and ready mappings. Migration 008 holds the
-backfill cursor. Review the existing collection and the scraper's reserved
-document ID range before enabling writes. Use the
+backfill cursor. Migration 009 tracks unresolved vector writes. Review the
+existing collection and the scraper's reserved document ID range before
+enabling writes. Use the
 [embedding configuration](configuration.md#embedding-services) settings.
 
 Use the scraper's Python 3.12 environment from the repository root:
@@ -131,6 +132,13 @@ A successful drain logs claimed and ready counts, and any retries, permanent
 input errors, or superseded claims that lost their fence. Document resolution
 uses public.ready_product_embeddings. Failed input becomes eligible for fresh
 work when the product's embedding input changes.
+
+Embedding writes use a PostgreSQL lock for each document ID across the remote
+request. Use a direct database connection or a session pooler. A timed-out
+write keeps its unresolved marker, even if a later retry succeeds. Before
+enabling retirement cleanup, stop older embedding writers and confirm their
+outstanding requests have settled. Keep each PostgreSQL revision queue paired
+with its original Zilliz collection.
 
 A price-only refresh keeps the document ID, current revision and work status.
 A refresh that changes text allocates a fresh ID. Superseded Zilliz rows can

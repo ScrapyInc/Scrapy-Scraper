@@ -11,8 +11,9 @@ import pytest
 
 from ingestor.cli import main
 from ingestor.config import load_settings
-from ingestor.embeddings import filtered
+from ingestor.embeddings import filtered, worker
 from ingestor.embeddings.client import NvidiaEmbedder
+from ingestor.embeddings.remote import RemoteError
 from ingestor.embeddings.vector_store import ZillizVectorStore
 from ingestor.embeddings.worker import drain
 from ingestor.logging import create_logger
@@ -20,7 +21,7 @@ from ingestor.normalization import tokenize
 from ingestor.providers.stream import SourceError
 from ingestor.providers.types import Branch, BranchIdentity, BranchKind, FileKind, PublishedFile
 from ingestor.repository.admission import admit_run
-from ingestor.repository.embeddings import claim_due, finish_claim, reconcile
+from ingestor.repository.embeddings import claim_due, finish_claim, lock_vector_document, reconcile
 from ingestor.repository.migrate import apply_migrations, load_migrations
 from ingestor.repository.recovery import get_run_status
 from ingestor.runs.worker import run_worker
@@ -459,6 +460,14 @@ class EmbeddingServices:
             data = [
                 {"fieldName": body["indexName"], "indexType": "AUTOINDEX", "metricType": "COSINE"}
             ]
+        elif path.endswith("/entities/delete"):
+            if self.failure == "delete":
+                raise httpx.ReadTimeout("fixture: delete outcome unknown")
+            removed = self.rows.pop(int(body["id"]), None)
+            data = {"deleteCount": int(removed is not None)}
+        elif path.endswith("/entities/get"):
+            assert body["consistencyLevel"] == "Strong"
+            data = [{"primary_key": key} for key in body["id"] if key in self.rows]
         else:
             assert path.endswith("/entities/upsert")
             (row,) = body["data"]
@@ -481,6 +490,12 @@ class EmbeddingServices:
                 batch_size=16,
                 limit=limit,
             )
+
+    def cleanup(self, document_id):
+        with httpx.Client(transport=httpx.MockTransport(self)) as http:
+            store = ZillizVectorStore(http, "https://zilliz.test", "stub", "products")
+            store.validate_schema()
+            return worker.cleanup_retired_vector(self.db, store, document_id)
 
 
 def test_filtered_backfill_only_sends_matching_names_and_resumes(harness, monkeypatch):
@@ -598,6 +613,10 @@ def test_embeddings_after_publication_and_resume_follow_same_document_ids(harnes
         assert len(row["vector768"]) == 768
     if failure == "zilliz":
         assert services.writes.count(services.writes[0]) == 2
+        assert db.execute(
+            "SELECT document_id FROM public.product_embedding_revisions "
+            "WHERE vector_write_unresolved"
+        ).fetchall() == [(services.writes[0],)]
 
 
 def test_embedded_input_is_split_and_only_bad_passage_fails(harness):
@@ -638,15 +657,21 @@ def test_late_upsert_cannot_replace_the_new_revision(harness):
     db, connect, _ = harness
     with db.transaction():
         reconcile(db, "victory", {"001": "Before"})
+    (retiring_id,) = db.execute(
+        "SELECT document_id FROM public.product_embedding_revisions"
+    ).fetchone()
     services = EmbeddingServices(db)
 
     def replace_during_upsert():
         services.before_write = None
         with connect() as other:
+            with lock_vector_document(other, retiring_id) as acquired:
+                assert not acquired
             with other.transaction():
                 reconcile(other, "victory", {"001": "After"})
             newer = EmbeddingServices(other)
             newer.rows = services.rows
+            assert not newer.cleanup(retiring_id)
             assert newer.drain().ready == 1
 
     services.before_write = replace_during_upsert
@@ -659,11 +684,64 @@ def test_late_upsert_cannot_replace_the_new_revision(harness):
     assert old[1:] == (False, "pending")
     assert new[1:] == (True, "ready")
     assert old[0] != new[0] and {old[0], new[0]} == services.rows.keys()
+    assert services.cleanup(old[0])
+    assert set(services.rows) == {new[0]}
+
+
+def test_retired_revision_with_a_timed_out_write_stays_queued_for_cleanup(harness):
+    db, connect, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"001": "Before timeout"})
+    with connect() as first:
+        services = EmbeddingServices(first, "zilliz")
+        assert services.drain().stopped_for == "ZILLIZ_UNAVAILABLE"
+    (document_id,) = services.writes
+    with db.transaction():
+        reconcile(db, "victory", {"001": None})
+    with connect() as restarted:
+        cleanup = EmbeddingServices(restarted)
+        assert not cleanup.cleanup(document_id)
+    assert db.execute(
+        "SELECT is_current, vector_write_unresolved FROM public.product_embedding_revisions "
+        "WHERE document_id=%s",
+        (document_id,),
+    ).fetchone() == (False, True)
+
+
+def test_cleanup_retries_after_a_timeout_and_after_confirmed_remote_deletion(harness, monkeypatch):
+    db, _, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"001": "Before deletion"})
+    services = EmbeddingServices(db)
+    assert services.drain().ready == 1
+    (document_id,) = services.writes
+    with db.transaction():
+        reconcile(db, "victory", {"001": None})
+    services.failure = "delete"
+    with pytest.raises(RemoteError, match="ZILLIZ_UNAVAILABLE"):
+        services.cleanup(document_id)
+    assert document_id in services.rows
+    services.failure = None
+
+    def interrupted(*args):
+        raise RuntimeError("fixture: interrupted after remote deletion")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "delete_retired_revision", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted after remote deletion"):
+            services.cleanup(document_id)
+    assert document_id not in services.rows
+    assert db.execute("SELECT document_id FROM public.product_embedding_revisions").fetchone() == (
+        document_id,
+    )
+    assert services.cleanup(document_id)
+    assert services.cleanup(document_id)
+    assert (
+        db.execute("SELECT document_id FROM public.product_embedding_revisions").fetchone() is None
+    )
 
 
 def test_restart_after_acknowledged_upsert_before_database_completion(harness, monkeypatch):
-    from ingestor.embeddings import worker
-
     db, _, _ = harness
     with db.transaction():
         reconcile(db, "victory", {"001": "Before crash"})
