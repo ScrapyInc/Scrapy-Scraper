@@ -1,5 +1,6 @@
 """Drain committed product revisions with bounded calls and fenced outcomes."""
 
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from random import uniform
@@ -22,7 +23,7 @@ from ..repository.embeddings import (
 )
 from .client import NvidiaEmbedder, Vectors
 from .remote import RemoteError
-from .text import fingerprint
+from .text import EmbeddingContract, fingerprint
 from .vector_store import ZillizVectorStore
 
 DEFAULT_DRAIN_LIMIT = 128
@@ -35,6 +36,7 @@ class DrainResult:
     retry: int = 0
     failed: int = 0
     stale: int = 0
+    contract_mismatches: int = 0
     stopped_for: str | None = None
 
 
@@ -47,7 +49,7 @@ def _embed(
 ) -> Iterator[tuple[ClaimedEmbedding, Vectors | None]]:
     check_budget()
     try:
-        vectors = embedder.embed_batch([job.passage for job in jobs])
+        vectors = embedder.embed_batch([job.passage for job in jobs], jobs[0].contract)
     except RemoteError as error:
         if error.kind != "input":
             raise
@@ -137,18 +139,25 @@ def drain(
                 break
             outstanding = {job.document_id: job for job in jobs}
             result.claimed += len(jobs)
-            if any(job.fingerprint != fingerprint(job.passage) for job in jobs):
-                raise RemoteError("EMBEDDING_CONTRACT_CHANGED", kind="pause")
-            if not validated:
+            groups: dict[EmbeddingContract, list[ClaimedEmbedding]] = defaultdict(list)
+            for job in jobs:
+                if job.fingerprint != fingerprint(job.passage, job.contract):
+                    result.contract_mismatches += 1
+                    finish(job, "pending", delay=900)
+                    del outstanding[job.document_id]
+                else:
+                    groups[job.contract].append(job)
+            if groups and not validated:
                 vector_store.validate_schema()
                 validated = True
-            for job, vectors in _embed(embedder, jobs, check_budget):
-                check_budget()
-                if vectors is None:
-                    finish(job, "failed")
-                else:
-                    save_vector(job, vectors)
-                del outstanding[job.document_id]
+            for group in groups.values():
+                for job, vectors in _embed(embedder, group, check_budget):
+                    check_budget()
+                    if vectors is None:
+                        finish(job, "failed")
+                    else:
+                        save_vector(job, vectors)
+                    del outstanding[job.document_id]
         except _DrainBudgetReached:
             for job in outstanding.values():
                 finish(job, "pending")
@@ -206,8 +215,9 @@ def run_embedding_drain(
         retry_count=result.retry,
         failed_count=result.failed,
         stale_count=result.stale,
+        contract_mismatch_count=result.contract_mismatches,
         error_code=result.stopped_for,
     )
     if cancelled is not None and cancelled():
         return 130
-    return int(bool(result.stopped_for or result.failed))
+    return int(bool(result.stopped_for or result.failed or result.contract_mismatches))

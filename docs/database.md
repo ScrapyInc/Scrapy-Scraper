@@ -391,3 +391,10 @@ range is reserved for this scraper in the existing Zilliz collection. Reverting
 the writer preserves the ID sequence. Rolling back migration 007 drops the
 queue, mapping and sequence, so coordinate any later reapply with the existing
 Zilliz documents under the collection's retention rules.
+
+Migration 010 records the embedding contract on each revision. A null contract
+means the original settings, including for rows created before the migration.
+Routine publication preserves the contract of a current revision and uses the
+original contract for newly enrolled products. The worker checks the stored
+fingerprint and uses the revision's model when calling NVIDIA. Rollback refuses
+to discard custom contracts while any revision still uses one.

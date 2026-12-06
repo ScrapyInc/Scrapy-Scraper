@@ -3,19 +3,29 @@
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from ..embeddings.text import embedding_text, fingerprint
+from ..embeddings.text import (
+    CONTRACT,
+    EmbeddingContract,
+    contract_from_record,
+    embedding_text,
+    fingerprint,
+)
 from .admission import _require_idle, _timeouts
 
 
 def reconcile(
-    connection: psycopg.Connection, chain_id: str, passages: Mapping[str, str | None]
+    connection: psycopg.Connection,
+    chain_id: str,
+    passages: Mapping[str, str | None],
+    *,
+    contract: EmbeddingContract = CONTRACT,
 ) -> int:
     """Register changed passages. The caller serializes writers for this chain."""
     if not passages:
@@ -25,7 +35,7 @@ def reconcile(
             {
                 "item_code": code,
                 "passage": passage,
-                "fingerprint": None if passage is None else fingerprint(passage),
+                "fingerprint": None if passage is None else fingerprint(passage, contract),
             }
             for code, passage in passages.items()
         ]
@@ -42,8 +52,9 @@ def reconcile(
     )
     return connection.execute(
         """
-        INSERT INTO public.product_embedding_revisions (chain_id, item_code, passage, fingerprint)
-        SELECT %s, item_code, passage, fingerprint
+        INSERT INTO public.product_embedding_revisions
+            (chain_id, item_code, passage, fingerprint, contract)
+        SELECT %s, item_code, passage, fingerprint, %s
         FROM jsonb_to_recordset(%s) AS candidate(item_code text, passage text, fingerprint text)
         WHERE fingerprint IS NOT NULL
           AND NOT EXISTS (
@@ -52,8 +63,28 @@ def reconcile(
                 AND revision.is_current
           )
         """,
-        (chain_id, candidates, chain_id),
+        (chain_id, None if contract == CONTRACT else Jsonb(asdict(contract)), candidates, chain_id),
     ).rowcount
+
+
+def reconcile_publication(
+    connection: psycopg.Connection, chain_id: str, products: Mapping[str, Mapping[str, str]]
+) -> None:
+    """Keep each current product's contract and enroll unassigned products with the default."""
+    assigned = {
+        code: contract_from_record(record)
+        for code, record in connection.execute(
+            "SELECT item_code, contract FROM public.product_embedding_revisions "
+            "WHERE chain_id=%s AND is_current AND contract IS NOT NULL",
+            (chain_id,),
+        )
+    }
+    passages: dict[EmbeddingContract, dict[str, str | None]] = defaultdict(dict)
+    for code, fields in products.items():
+        contract = assigned.get(code, CONTRACT)
+        passages[contract][code] = embedding_text(fields, contract)
+    for contract, group in passages.items():
+        reconcile(connection, chain_id, group, contract=contract)
 
 
 def lock_catalog(connection: psycopg.Connection, chain_id: str) -> None:
@@ -116,6 +147,7 @@ class ClaimedEmbedding:
     fingerprint: str
     attempts: int
     token: UUID = field(repr=False)
+    contract: EmbeddingContract = CONTRACT
 
 
 def begin_vector_write(connection: psycopg.Connection, job: ClaimedEmbedding) -> bool | None:
@@ -182,7 +214,7 @@ def claim_due(
                 attempts = attempts + 1
             FROM due
             WHERE revision.document_id = due.document_id
-            RETURNING revision.document_id, passage, fingerprint, attempts, lease_token
+            RETURNING revision.document_id, passage, fingerprint, attempts, lease_token, contract
             """,
             {
                 "ids": None if document_ids is None else list(document_ids),
@@ -191,7 +223,7 @@ def claim_due(
                 "lease": timedelta(seconds=lease_seconds),
             },
         ).fetchall()
-    return tuple(ClaimedEmbedding(*row) for row in rows)
+    return tuple(ClaimedEmbedding(*row[:-1], contract_from_record(row[-1])) for row in rows)
 
 
 def finish_claim(
@@ -235,6 +267,7 @@ def _catalog_page(
     limit: int,
     *,
     name_terms: Sequence[str] | None = None,
+    contract: EmbeddingContract = CONTRACT,
 ) -> dict[str, str | None]:
     rows = connection.execute(
         """
@@ -261,7 +294,8 @@ def _catalog_page(
                 "manufacture_item_description": description,
                 "quantity": quantity,
                 "unit_qty": unit,
-            }
+            },
+            contract,
         )
         for code, title, manufacturer, description, quantity, unit in rows
     }
@@ -274,16 +308,19 @@ def enroll_matching_page(
     limit: int,
     *,
     name_terms: Sequence[str],
+    contract: EmbeddingContract = CONTRACT,
 ) -> tuple[str | None, tuple[int, ...]]:
     """Enroll one page under the publication lock and return only its exact revision IDs."""
     _require_idle(connection)
     with connection.transaction():
         _timeouts(connection)
         lock_catalog(connection, chain)
-        passages = _catalog_page(connection, chain, after, limit, name_terms=name_terms)
+        passages = _catalog_page(
+            connection, chain, after, limit, name_terms=name_terms, contract=contract
+        )
         if not passages:
             return None, ()
-        reconcile(connection, chain, passages)
+        reconcile(connection, chain, passages, contract=contract)
         rows = connection.execute(
             """
             SELECT document_id FROM public.product_embedding_revisions

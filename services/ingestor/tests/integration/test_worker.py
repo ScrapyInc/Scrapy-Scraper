@@ -419,6 +419,7 @@ class EmbeddingServices:
         self.db = db
         self.failure = failure
         self.batches = []
+        self.models = []
         self.rows = {}
         self.writes = []
         self.before_write = None
@@ -430,6 +431,7 @@ class EmbeddingServices:
         path = request.url.path
         if path == "/v1/embeddings":
             self.batches.append(body["input"])
+            self.models.append(body["model"])
             if self.failure == "nvidia":
                 return httpx.Response(429, headers={"Retry-After": "20"})
             if self.failure == "input" and (
@@ -831,3 +833,32 @@ def test_backfill_waits_for_concurrent_publication_and_reads_the_new_catalog(har
     assert db.execute(
         "SELECT item_code,passage FROM public.product_embedding_revisions WHERE is_current"
     ).fetchall() == [("007", "Private fixture product\n60 ml")]
+
+
+def test_mixed_queue_uses_enrolled_models_and_skips_corrupt_fingerprints(harness):
+    from dataclasses import replace
+
+    from ingestor.embeddings.text import CONTRACT
+
+    db, _, _ = harness
+    custom = replace(CONTRACT, model="test/custom-embed")
+    with db.transaction():
+        reconcile(db, "victory", {"01": "Default"})
+        reconcile(db, "victory", {"02": "Custom", "03": "Corrupt"}, contract=custom)
+        db.execute(
+            "UPDATE public.product_embedding_revisions SET fingerprint=repeat('0', 64) "
+            "WHERE item_code='03'"
+        )
+
+    services = EmbeddingServices(db)
+    result = services.drain()
+
+    assert result.ready == 2
+    assert result.contract_mismatches == 1
+    assert dict(zip(services.models, services.batches, strict=True)) == {
+        CONTRACT.model: ["Default"],
+        custom.model: ["Custom"],
+    }
+    assert db.execute(
+        "SELECT item_code, status FROM public.product_embedding_revisions ORDER BY item_code"
+    ).fetchall() == [("01", "ready"), ("02", "ready"), ("03", "pending")]

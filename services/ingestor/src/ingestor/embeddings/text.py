@@ -30,6 +30,12 @@ class EmbeddingContract:
 CONTRACT = EmbeddingContract()
 
 
+def contract_from_record(record: dict | None) -> EmbeddingContract:
+    if record is None:
+        return CONTRACT
+    return EmbeddingContract(**(record | {"product_fields": tuple(record["product_fields"])}))
+
+
 def embedding_text(
     fields: Mapping[str, str | None], contract: EmbeddingContract = CONTRACT
 ) -> str | None:

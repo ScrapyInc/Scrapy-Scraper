@@ -57,6 +57,7 @@ def test_repository_has_ordered_paired_forward_and_rollback_migrations():
         "007",
         "008",
         "009",
+        "010",
     ]
     assert len(migrations[0].checksum) == 64
     assert "CREATE TABLE supermarket.products" in migrations[0].forward
