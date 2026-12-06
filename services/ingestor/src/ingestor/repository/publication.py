@@ -9,6 +9,7 @@ import psycopg
 from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
+from ..chains import FEEDS, Feed
 from ..collection import ChainCollection
 from ..logging.types import Logger
 from ..normalization import tokenize
@@ -18,6 +19,7 @@ from .admission import _timeouts
 from .embeddings import lock_catalog, reconcile_publication, retire_removed
 
 _INSERT_COLUMNS = (
+    "country_code",
     "chain_id",
     *XML_COLUMNS,
     "sample_count",
@@ -187,6 +189,7 @@ def publish_collection(
     owner: RunOwnership,
     collection: ChainCollection,
     *,
+    feed: Feed | None = None,
     logger: Logger | None = None,
     failure_code: str | None = None,
     lease_seconds: int = 300,
@@ -225,12 +228,24 @@ def publish_collection(
                 connection, owner, result.chain_id, run_started_at, now, lease_seconds
             )
             if result.can_publish:
+                if feed is None:
+                    feed = next((entry for entry in FEEDS if entry.id == result.chain_id), None)
+                if feed is None or feed.chain_id != result.chain_id:
+                    raise PublicationError("INVALID_PUBLICATION_FEED")
                 lock_catalog(connection, result.chain_id)
+                identity = connection.execute(
+                    "SELECT country_code FROM public.chains WHERE id=%s FOR NO KEY UPDATE",
+                    (result.chain_id,),
+                ).fetchone()
+                if identity is None or identity[0] is None or identity[0] != feed.country_code:
+                    raise PublicationError("CATALOG_COUNTRY_MISMATCH")
                 connection.execute(
                     "DELETE FROM public.products WHERE chain_id=%s", (result.chain_id,)
                 )
                 with connection.cursor() as cursor:
-                    cursor.executemany(_INSERT, ((*row, now, owner.run_id) for row in rows))
+                    cursor.executemany(
+                        _INSERT, ((feed.country_code, *row, now, owner.run_id) for row in rows)
+                    )
                 retire_removed(connection, result.chain_id)
                 reconcile_publication(
                     connection,

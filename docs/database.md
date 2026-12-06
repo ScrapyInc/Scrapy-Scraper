@@ -429,3 +429,10 @@ GROUP BY chain.id;
 
 The expansion rollback restores the original ready view and removes the country
 columns. Roll back dependent readers and writers before running it.
+
+Migration 013 validates requested refresh chains against `public.chains`. A new
+market requires a distinct registered chain ID, an enabled chain row, and a
+configured feed and provider binding. The publisher compares the resolved feed
+country with the persisted chain country inside the publication transaction. It
+aborts before replacing products if the two disagree. Rolling back migration 013
+requires all retained refresh runs to use the legacy chain IDs.

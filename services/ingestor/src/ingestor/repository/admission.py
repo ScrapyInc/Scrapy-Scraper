@@ -6,13 +6,23 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.pq import TransactionStatus
 
-from ..chains import CHAINS
 from ..logging.types import Logger
 from ..runs.admission import AdmissionError, AdmittedRun, validate_request
 from .recovery import reconcile_for_admission
 
-# All ten identities participate so deferred-source changes cannot shift indexes.
-_CHAIN_IDS = tuple(sorted(chain.id for chain in CHAINS))
+# Preserve the advisory lock keys used by older writers during rollout.
+_LEGACY_CHAIN_LOCKS = {
+    "carrefour": 0,
+    "hatzi-hinam": 1,
+    "keshet-teamim": 2,
+    "mahsanei-hashuk": 3,
+    "osher-ad": 4,
+    "rami-levy": 5,
+    "shufersal": 6,
+    "tiv-taam": 7,
+    "victory": 8,
+    "yochananof": 9,
+}
 
 
 def _require_idle(connection: psycopg.Connection) -> None:
@@ -71,13 +81,14 @@ def _admit_in_transaction(connection, chains, origin):
     run_id, pending_token = uuid4(), uuid4()
     _timeouts(connection)
     for chain in chains:
-        # Exact stable registry index avoids hash collisions and needs no
-        # UPDATE permission on chains for the control role. Reserve this
-        # advisory-lock namespace for admission; never hold session locks.
-        connection.execute(
-            "SELECT pg_advisory_xact_lock(1397900113, %s)",
-            (_CHAIN_IDS.index(chain),),
-        )
+        if chain in _LEGACY_CHAIN_LOCKS:
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(1397900113, %s)", (_LEGACY_CHAIN_LOCKS[chain],)
+            )
+        else:
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(1397900113, hashtext(%s) | (-2147483648))", (chain,)
+            )
     enabled = connection.execute(
         "SELECT id FROM public.chains WHERE id=ANY(%s) AND enabled ORDER BY id",
         (list(chains),),

@@ -46,6 +46,15 @@ class Settings:
                 return feed
         raise ConfigurationError("Market identities contain no assignment for the requested feed")
 
+    def publication_feed(self, chain_id: str) -> Feed:
+        matches = [feed for feed in self.feeds if feed.chain_id == chain_id]
+        if len(matches) == 1:
+            return matches[0]
+        for feed in matches:
+            if feed.id == chain_id:
+                return feed
+        raise ConfigurationError("The requested chain requires one default publication feed")
+
     def market_manifest(self) -> dict:
         return {
             "schemaVersion": 1,

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[4]
 
 def test_country_expansion_preserves_legacy_writes_ready_ids_and_grants(migration_db):
     db = migration_db
-    migrations = load_migrations(ROOT)
+    migrations = load_migrations(ROOT)[:12]
     apply_migrations(db, migrations[:11])
     run = admit_run(db, ("victory",))
     insert = (
@@ -66,7 +66,7 @@ def test_country_expansion_preserves_legacy_writes_ready_ids_and_grants(migratio
 
 def test_country_expansion_reports_unknown_chains_and_rolls_back(migration_db):
     db = migration_db
-    migrations = load_migrations(ROOT)
+    migrations = load_migrations(ROOT)[:12]
     apply_migrations(db, migrations[:11])
     db.execute("INSERT INTO public.chains(id,display_name) VALUES ('unmapped','Unmapped market')")
 

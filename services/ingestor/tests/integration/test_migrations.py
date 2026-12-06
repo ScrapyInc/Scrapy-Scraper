@@ -39,6 +39,7 @@ def test_apply_is_idempotent_and_records_forward_and_rollback_checksums(migratio
         "010",
         "011",
         "012",
+        "013",
     )
     assert apply_migrations(migration_db, migrations) == ()
     assert migration_status(migration_db, migrations) == (
@@ -54,6 +55,7 @@ def test_apply_is_idempotent_and_records_forward_and_rollback_checksums(migratio
         "010",
         "011",
         "012",
+        "013",
     )
     record = migration_db.execute(
         "SELECT checksum,rollback_checksum FROM public.schema_migrations WHERE version='001'"
@@ -73,6 +75,7 @@ def test_changed_applied_sql_is_rejected_before_further_work(migration_db):
 def test_explicit_rollback_removes_domain_tables_and_can_be_reapplied(migration_db):
     migrations = load_migrations(ROOT)
     apply_migrations(migration_db, migrations)
+    rollback_migration(migration_db, migrations, version="013")
     rollback_migration(migration_db, migrations, version="012")
     rollback_migration(migration_db, migrations, version="011")
     rollback_migration(migration_db, migrations, version="010")
@@ -103,6 +106,7 @@ def test_explicit_rollback_removes_domain_tables_and_can_be_reapplied(migration_
         "010",
         "011",
         "012",
+        "013",
     )
 
 
@@ -111,8 +115,8 @@ def test_failed_sql_rolls_back_ddl_and_ledger_for_the_entire_batch(migration_db)
     invalid_sql = "CREATE TABLE public.marker(id integer); SELECT definitely_missing_column;"
     broken = replace(
         migrations[0],
-        version="013",
-        name="013_broken.sql",
+        version="014",
+        name="014_broken.sql",
         forward=invalid_sql,
         checksum=hashlib.sha256(invalid_sql.encode()).hexdigest(),
     )
@@ -132,7 +136,7 @@ def test_concurrent_runners_apply_each_version_once(migration_db):
         results = list(workers.map(apply_once, range(2)))
     assert sorted(results) == [
         (),
-        ("001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012"),
+        tuple(migration.version for migration in migrations),
     ]
     assert migration_status(migration_db, migrations) == (
         "001",
@@ -147,6 +151,7 @@ def test_concurrent_runners_apply_each_version_once(migration_db):
         "010",
         "011",
         "012",
+        "013",
     )
 
 
@@ -168,6 +173,7 @@ def test_rollback_only_targets_the_latest_applied_version(migration_db):
         "010",
         "011",
         "012",
+        "013",
     )
 
 
@@ -179,6 +185,7 @@ def test_cli_status_apply_and_rollback_use_only_explicit_admin_environment(migra
     env = {"DATABASE_URL": url}
     assert main(["status"], env=env) == 0
     assert main(["apply"], env=env) == 0
+    assert main(["rollback", "--version", "013"], env=env) == 0
     assert main(["rollback", "--version", "012"], env=env) == 0
     assert main(["rollback", "--version", "011"], env=env) == 0
     assert main(["rollback", "--version", "010"], env=env) == 0
@@ -224,6 +231,7 @@ def test_upgrade_moves_existing_data_and_removes_legacy_schema(migration_db):
         "010",
         "011",
         "012",
+        "013",
     )
     assert migration_db.execute("SELECT to_regnamespace('supermarket')").fetchone()[0] is None
     assert (
@@ -245,6 +253,7 @@ def test_upgrade_moves_existing_data_and_removes_legacy_schema(migration_db):
         "010",
         "011",
         "012",
+        "013",
     )
 
 
@@ -273,6 +282,7 @@ def test_xml_migration_preserves_known_existing_values_and_removes_old_columns(m
         "010",
         "011",
         "012",
+        "013",
     )
     assert migration_db.execute(
         "SELECT item_code,item_name,item_price,quantity,unit_qty,price_update_time "
@@ -288,6 +298,7 @@ def test_xml_migration_preserves_known_existing_values_and_removes_old_columns(m
     assert not columns.intersection(
         {"compatibility_metadata", "source_updated_at", "newest_source_updated_at", "name", "price"}
     )
+    rollback_migration(migration_db, migrations, version="013")
     rollback_migration(migration_db, migrations, version="012")
     rollback_migration(migration_db, migrations, version="011")
     rollback_migration(migration_db, migrations, version="010")
@@ -318,6 +329,7 @@ def test_legacy_rollback_refuses_unrepresentable_raw_values_without_losing_rows(
         "VALUES ('victory','001','not numeric',1,%s)",
         (run.id,),
     )
+    rollback_migration(migration_db, migrations, version="013")
     rollback_migration(migration_db, migrations, version="012")
     rollback_migration(migration_db, migrations, version="011")
     rollback_migration(migration_db, migrations, version="010")
@@ -362,6 +374,7 @@ def test_search_token_backfill_preserves_names_and_matches_existing_token_rules(
         "010",
         "011",
         "012",
+        "013",
     )
     assert migration_db.execute("SELECT count(*) FROM public.products").fetchone()[0] == len(cases)
     for i, case in enumerate(cases):
@@ -406,6 +419,7 @@ def test_duplicate_field_migration_merges_values_without_overwriting_canonical_d
         "010",
         "011",
         "012",
+        "013",
     )
     assert migration_db.execute(
         "SELECT manufacture_name,b_is_weighted,price_update_time,item_name,name_tokens "

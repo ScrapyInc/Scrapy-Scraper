@@ -9,6 +9,8 @@ import httpx
 import psycopg
 import pytest
 
+from ingestor import config
+from ingestor.chains import Chain, Feed
 from ingestor.cli import main
 from ingestor.config import load_settings
 from ingestor.embeddings import filtered, worker
@@ -24,6 +26,7 @@ from ingestor.repository.admission import admit_run
 from ingestor.repository.embeddings import claim_due, finish_claim, lock_vector_document, reconcile
 from ingestor.repository.migrate import apply_migrations, load_migrations
 from ingestor.repository.recovery import get_run_status
+from ingestor.runs import admission
 from ingestor.runs.worker import run_worker
 
 from .conftest import ROOT
@@ -151,6 +154,65 @@ def test_worker_reads_only_authorized_chains_and_runs_full_pipeline(harness):
     finished = next(record for record in capture.records if record["event"] == "run.finished")
     assert finished["fields"]["failed_chain_count"] == 0
     assert finished["fields"]["failed_chains"] == []
+
+
+def test_repeat_refresh_keeps_same_barcode_separate_by_market(harness, monkeypatch):
+    db, _, _ = harness
+    es_chain = Chain("victory-es", "Victory Spain", "ES")
+    chains = (*config.CHAINS, es_chain)
+    monkeypatch.setattr(config, "CHAINS", chains)
+    monkeypatch.setattr(admission, "CHAINS", chains)
+    monkeypatch.setattr(config, "FEEDS", (*config.FEEDS, Feed("es-price", es_chain.id, "ES")))
+    settings = load_settings({"ENABLED_CHAINS": "victory,victory-es"})
+    db.execute(
+        "INSERT INTO public.chains(id,display_name,country_code) VALUES (%s,%s,%s)",
+        (es_chain.id, es_chain.display_name, es_chain.country_code),
+    )
+
+    def refresh():
+        run = admit_run(db, settings.enabled_chains)
+        code, _ = execute(
+            harness, run.id, lambda chain, *_: FixtureProvider(chain), settings=settings
+        )
+        assert code == 0
+        return db.execute(
+            "SELECT chain_id, country_code, item_code, item_price, sample_count, document_id "
+            "FROM public.products JOIN public.product_embedding_revisions "
+            "USING (chain_id,item_code) "
+            "WHERE is_current ORDER BY chain_id"
+        ).fetchall()
+
+    first = refresh()
+    assert [row[:-1] for row in first] == [
+        ("victory", "IL", "007", "11.0000", 3),
+        ("victory-es", "ES", "007", "11.0000", 3),
+    ]
+    assert first[0][-1] != first[1][-1]
+    assert refresh() == first
+
+
+def test_worker_rejects_conflicting_market_without_replacing_catalog(harness, monkeypatch):
+    db, _, _ = harness
+    run = admit_run(db, ("victory",))
+    assert execute(harness, run.id, lambda chain, *_: FixtureProvider(chain))[0] == 0
+    previous = db.execute("SELECT * FROM public.products").fetchall()
+
+    monkeypatch.setattr(
+        config,
+        "CHAINS",
+        tuple(replace(c, country_code="ES") if c.id == "victory" else c for c in config.CHAINS),
+    )
+    monkeypatch.setattr(
+        config,
+        "FEEDS",
+        tuple(replace(f, country_code="ES") if f.id == "victory" else f for f in config.FEEDS),
+    )
+    run = admit_run(db, ("victory",))
+    code, _ = execute(
+        harness, run.id, lambda chain, *_: FixtureProvider(chain), settings=load_settings({})
+    )
+    assert code == 1
+    assert db.execute("SELECT * FROM public.products").fetchall() == previous
 
 
 def test_cli_refresh_without_id_admits_and_publishes_using_worker_role(harness):
