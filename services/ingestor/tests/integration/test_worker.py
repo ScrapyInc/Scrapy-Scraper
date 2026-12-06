@@ -11,10 +11,12 @@ import pytest
 
 from ingestor.cli import main
 from ingestor.config import load_settings
+from ingestor.embeddings import filtered
 from ingestor.embeddings.client import NvidiaEmbedder
 from ingestor.embeddings.vector_store import ZillizVectorStore
 from ingestor.embeddings.worker import drain
 from ingestor.logging import create_logger
+from ingestor.normalization import tokenize
 from ingestor.providers.stream import SourceError
 from ingestor.providers.types import Branch, BranchIdentity, BranchKind, FileKind, PublishedFile
 from ingestor.repository.admission import admit_run
@@ -479,6 +481,73 @@ class EmbeddingServices:
                 batch_size=16,
                 limit=limit,
             )
+
+
+def test_filtered_backfill_only_sends_matching_names_and_resumes(harness, monkeypatch):
+    db, connect, _ = harness
+    run = admit_run(db, ("victory",))
+    db.execute("DELETE FROM public.chain_leases WHERE run_id=%s", (run.id,))
+    for item_code, title, description in (
+        ("01", "סוכר חום", None),
+        ("02", "קמח וסוכר", None),
+        ("03", "סוכריות", "סוכר"),
+        ("04", "ביסקוויט", "קמח"),
+        ("05", "מים", None),
+        ("06", "שמן", None),
+    ):
+        db.execute(
+            "INSERT INTO public.products (chain_id,item_code,item_name,"
+            "manufacture_item_description,name_tokens,sample_count,run_id) "
+            "VALUES ('victory',%s,%s,%s,%s,1,%s)",
+            (item_code, title, description, list(tokenize(title)), run.id),
+        )
+    with db.transaction():
+        reconcile(db, "victory", {"05": "מים", "06": "שמן"})
+        db.execute(
+            "UPDATE public.product_embedding_revisions SET status='ready' WHERE item_code='05'"
+        )
+
+    services = EmbeddingServices(db, "nvidia")
+    client = httpx.Client
+    monkeypatch.setattr(
+        filtered.httpx, "Client", lambda **_: client(transport=httpx.MockTransport(services))
+    )
+    monkeypatch.setattr(filtered, "_PAGE_SIZE", 1)
+    args = ["embeddings-backfill-by-name", "--name-terms", "סוכר, קמח, מים, סוכר"]
+    database = {"DATABASE_URL": "postgresql://worker@db.test/catalog"}
+    env = database | {
+        "NVIDIA_NIM_KEY": "stub",
+        "ZILLIZ_URI": "https://zilliz.test",
+        "ZILLIZ_TOKEN": "stub",
+        "ZILLIZ_COLLECTION": "products",
+    }
+    capture = Capture()
+    assert (
+        main(args + ["--dry-run"], env=database, connection_factory=connect, transport=capture) == 0
+    )
+    assert capture.records[-1]["fields"]["matched_count"] == 3
+    assert capture.records[-1]["fields"]["ready_count"] == 1
+    assert db.execute("SELECT count(*) FROM public.product_embedding_revisions").fetchone() == (2,)
+    assert not services.batches
+    assert main(args, env=env, connection_factory=connect, transport=capture) == 1
+    assert services.batches == [["סוכר חום"]]
+    db.execute("UPDATE public.product_embedding_revisions SET next_attempt_at=now()")
+
+    services.failure = None
+    assert main(args, env=env, connection_factory=connect, transport=capture) == 0
+    assert services.batches == [["סוכר חום"], ["סוכר חום"], ["קמח וסוכר"]]
+    assert len(services.rows) == 2
+    for row in services.rows.values():
+        assert len(row["vector2048"]) == 2048
+        assert len(row["vector768"]) == 768
+    assert db.execute(
+        "SELECT item_code, status FROM public.product_embedding_revisions ORDER BY item_code"
+    ).fetchall() == [("01", "ready"), ("02", "ready"), ("05", "ready"), ("06", "pending")]
+    assert main(args, env=env, connection_factory=connect, transport=capture) == 0
+    assert len(services.batches) == 3
+    assert db.execute(
+        "SELECT chain_id, item_code, complete FROM public.product_embedding_backfill"
+    ).fetchone() == (None, None, False)
 
 
 @pytest.mark.parametrize("failure", [None, "nvidia", "zilliz"])

@@ -36,6 +36,9 @@ def test_required_database_error_is_sanitized(capsys):
         ["probe", "--chains", "secret-unknown-chain"],
         ["probe", "--max-branches", "0"],
         ["probe", "--max-branches", "4"],
+        ["embeddings-backfill-by-name", "--name-terms", "secret-two words"],
+        ["embeddings-backfill-by-name", "--name-terms", ","],
+        ["embeddings-backfill-by-name", "--dry-run"],
     ],
 )
 def test_invalid_command_arguments_never_echo_values(args, capsys):

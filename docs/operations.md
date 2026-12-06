@@ -141,6 +141,29 @@ the embedding tables and sequence. Run a fresh backfill with the embedding-aware
 writer before resuming use of ready mappings. Use migration rollback only after
 coordinating database and collection state under the same retention rules.
 
+### Local backfill by product name
+
+From the repository root in PowerShell, preview the current matches with the
+scraper's Python 3.12 environment and configured database:
+
+```powershell
+$embeddingTerms = 'מים,ביצה,ביצים,קמח,סוכר,מלח,שמרים,שמן,וניל,שוקולד,קקאו,חמאה'
+& .venv312/Scripts/python.exe -m ingestor.cli embeddings-backfill-by-name --name-terms $embeddingTerms --dry-run
+```
+
+After checking the counts, run the same command without `--dry-run` to process
+all matches. Configure `NVIDIA_NIM_KEY`, `ZILLIZ_URI`, `ZILLIZ_TOKEN`, and
+`ZILLIZ_COLLECTION` in the local environment for the write run. Keep the
+local process running until the summary reports `complete=true`.
+
+The filter matches any listed whole token using the catalog's product-name
+tokenizer. For example, `סוכר חום` matches `סוכר`. Each page registers
+and claims only matching revisions, and each product gets both vector
+dimensions. Rerun with the same terms after an interruption or a provider
+retry delay. Completed revisions are reused, and outstanding leases become
+claimable when they expire. Unrelated work stays outside the command's drain,
+and the full-catalog backfill cursor is independent.
+
 ### Hosted pilot
 
 Run an authorized pilot on the actual hosted runner against the existing

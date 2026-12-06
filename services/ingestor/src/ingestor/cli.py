@@ -10,15 +10,19 @@ from uuid import UUID
 from .chains import CHAINS
 from .config import ConfigurationError, load_settings
 from .embeddings.backfill import run_embedding_backfill
+from .embeddings.filtered import run_filtered_backfill
 from .embeddings.worker import DEFAULT_DRAIN_LIMIT, run_embedding_drain
 from .environment import EnvironmentFileError, load_environment
 from .logging import create_logger
 from .logging.types import Transport
+from .normalization import tokenize
 from .providers.published import PublishedProvider
 from .repository.connection import DatabaseConnectionError, make_connection_factory
 from .runs.manual import run_manual
 from .runs.schedule import run_scheduled
 from .runs.worker import ConnectionFactory, ProviderFactory
+
+_EMBEDDING_COMMANDS = ("embeddings-drain", "embeddings-backfill", "embeddings-backfill-by-name")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -55,6 +59,13 @@ def _chains(value: str) -> tuple[str, ...]:
     return ids
 
 
+def _name_terms(value: str) -> tuple[str, ...]:
+    groups = [tokenize(part) for part in value.split(",")]
+    if any(len(group) != 1 for group in groups):
+        raise argparse.ArgumentTypeError("Provide a comma-separated list of single name tokens")
+    return tuple(dict.fromkeys(group[0] for group in groups))
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="ingestor")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -79,6 +90,13 @@ def _parser() -> argparse.ArgumentParser:
     backfill.add_argument("--page-size", type=_embedding_limit, default=250)
     backfill.add_argument("--pages", type=_embedding_limit, default=4)
     backfill.add_argument("--restart", action="store_true", help="Begin a new pass from the start")
+    filtered = commands.add_parser(
+        "embeddings-backfill-by-name", help="Enroll and embed products matching name tokens"
+    )
+    filtered.add_argument(
+        "--name-terms", required=True, type=_name_terms, help="Comma-separated whole name tokens"
+    )
+    filtered.add_argument("--dry-run", action="store_true", help="Count matches without writing")
     return parser
 
 
@@ -95,8 +113,7 @@ def main(
         process = load_environment(env)
         settings = load_settings(
             process,
-            require_database=args.command
-            in ("refresh", "scheduled", "embeddings-drain", "embeddings-backfill")
+            require_database=args.command in ("refresh", "scheduled", *_EMBEDDING_COMMANDS)
             or getattr(args, "require_database", False),
         )
         chains = getattr(args, "chains", None) or settings.enabled_chains
@@ -132,7 +149,7 @@ def main(
             from .pilot import run_pilot
 
             return run_pilot(chains, settings, logger, provider_factory or PublishedProvider)
-        if args.command in ("embeddings-drain", "embeddings-backfill"):
+        if args.command in _EMBEDDING_COMMANDS:
             try:
                 connect = connection_factory or make_connection_factory(
                     settings.database_url or "", env=process
@@ -151,6 +168,15 @@ def main(
                     pages=args.pages,
                     page_size=args.page_size,
                     restart=args.restart,
+                )
+            if args.command == "embeddings-backfill-by-name":
+                return run_filtered_backfill(
+                    connect,
+                    process,
+                    settings.embedding_batch_size,
+                    logger,
+                    name_terms=args.name_terms,
+                    dry_run=args.dry_run,
                 )
             return run_embedding_drain(
                 connect, process, settings.embedding_batch_size, logger, limit=args.limit

@@ -161,18 +161,29 @@ class BackfillPage:
 
 
 def _catalog_page(
-    connection: psycopg.Connection, chain: str, after: str | None, limit: int
+    connection: psycopg.Connection,
+    chain: str,
+    after: str | None,
+    limit: int,
+    *,
+    name_terms: Sequence[str] | None = None,
 ) -> dict[str, str | None]:
     rows = connection.execute(
         """
         SELECT item_code, item_name, manufacture_name, manufacture_item_description,
                quantity, unit_qty
         FROM public.products
-        WHERE chain_id = %s AND item_code > coalesce(%s, '')
+        WHERE chain_id = %(chain)s AND item_code > coalesce(%(after)s, '')
+          AND (%(terms)s::text[] IS NULL OR name_tokens && %(terms)s::text[])
         ORDER BY item_code
-        LIMIT %s
+        LIMIT %(limit)s
         """,
-        (chain, after, limit),
+        {
+            "chain": chain,
+            "after": after,
+            "limit": limit,
+            "terms": None if name_terms is None else list(name_terms),
+        },
     ).fetchall()
     return {
         code: embedding_text(
@@ -185,6 +196,58 @@ def _catalog_page(
             }
         )
         for code, title, manufacturer, description, quantity, unit in rows
+    }
+
+
+def enroll_matching_page(
+    connection: psycopg.Connection,
+    chain: str,
+    after: str | None,
+    limit: int,
+    *,
+    name_terms: Sequence[str],
+) -> tuple[str | None, tuple[int, ...]]:
+    """Enroll one page under the publication lock and return only its exact revision IDs."""
+    _require_idle(connection)
+    with connection.transaction():
+        _timeouts(connection)
+        lock_catalog(connection, chain)
+        passages = _catalog_page(connection, chain, after, limit, name_terms=name_terms)
+        if not passages:
+            return None, ()
+        reconcile(connection, chain, passages)
+        rows = connection.execute(
+            """
+            SELECT document_id FROM public.product_embedding_revisions
+            WHERE chain_id = %s AND is_current AND item_code = ANY(%s)
+            """,
+            (chain, [code for code, passage in passages.items() if passage is not None]),
+        ).fetchall()
+        return next(reversed(passages)), tuple(document_id for (document_id,) in rows)
+
+
+def matching_queue_counts(
+    connection: psycopg.Connection, name_terms: Sequence[str]
+) -> dict[str, int]:
+    matched, ready, pending, failed = connection.execute(
+        """
+        SELECT count(*), count(*) FILTER (WHERE revision.status = 'ready'),
+               count(*) FILTER (WHERE revision.status = 'pending'),
+               count(*) FILTER (WHERE revision.status = 'failed')
+        FROM public.products AS product
+        LEFT JOIN public.product_embedding_revisions AS revision
+            ON revision.chain_id = product.chain_id AND revision.item_code = product.item_code
+            AND revision.is_current
+        WHERE product.name_tokens && %s::text[]
+        """,
+        (list(name_terms),),
+    ).fetchone()
+    return {
+        "matched_count": matched,
+        "ready_count": ready,
+        "pending_count": pending,
+        "failed_count": failed,
+        "unenrolled_count": matched - ready - pending - failed,
     }
 
 
