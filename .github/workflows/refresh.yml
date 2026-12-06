@@ -70,6 +70,11 @@ jobs:
           DATABASE_SSLROOTCERT: Temp/database-ca.crt
           EMBEDDING_DRAIN_AFTER_REFRESH: ${{ vars.EMBEDDING_DRAIN_AFTER_REFRESH }}
           EMBEDDING_BATCH_SIZE: ${{ vars.EMBEDDING_BATCH_SIZE || secrets.EMBEDDING_BATCH_SIZE || '16' }}
+          EMBEDDING_MODEL: ${{ vars.EMBEDDING_MODEL || 'nvidia/nemotron-3.5-embed-8b' }}
+          EMBEDDING_PRODUCT_FIELDS: ${{ vars.EMBEDDING_PRODUCT_FIELDS || 'item_name,manufacture_name,manufacture_item_description,quantity,unit_qty' }}
+          EMBEDDING_REVISION: ${{ vars.EMBEDDING_REVISION || '1' }}
+          RUN_LEASE_SECONDS: ${{ vars.RUN_LEASE_SECONDS || '300' }}
+          HEARTBEAT_SECONDS: ${{ vars.HEARTBEAT_SECONDS || '30' }}
           NVIDIA_NIM_KEY: ${{ secrets.NVIDIA_NIM_KEY }}
           ZILLIZ_URI: ${{ secrets.ZILLIZ_URI }}
           ZILLIZ_TOKEN: ${{ secrets.ZILLIZ_TOKEN }}
