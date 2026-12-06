@@ -923,3 +923,134 @@ def test_backfill_dispatch_resumes_and_restarts_when_scope_or_contract_changes(h
     assert backfill("", revision="4") == 0
     assert current()["01"] != full["01"]
     assert current()["02"] == full["02"]
+
+
+@pytest.mark.parametrize("provider_pause", [False, True])
+def test_lifecycle_runs_cleanup_retries_around_embedding(harness, provider_pause):
+    db, _, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"01": "Old milk", "02": "Discontinued", "03": "Old bread"})
+        retired = [
+            row[0]
+            for row in db.execute(
+                "SELECT document_id FROM public.product_embedding_revisions ORDER BY document_id"
+            )
+        ]
+        reconcile(db, "victory", {"01": "New milk", "02": None, "03": None})
+
+    events = []
+    failures = dict(zip(retired, (1, 2, 3), strict=True))
+    services = EmbeddingServices(db, "nvidia" if provider_pause else None)
+
+    def remote(request):
+        if request.url.path.endswith("/entities/delete"):
+            document = int(json.loads(request.content)["id"])
+            events.append(document)
+            if failures[document]:
+                failures[document] -= 1
+                return httpx.Response(503)
+        elif request.url.path == "/v1/embeddings":
+            events.append("embed")
+        return services(request)
+
+    first, second, third = retired
+    with httpx.Client(transport=httpx.MockTransport(remote)) as http:
+        result = worker.run_embedding_cycle(
+            db,
+            NvidiaEmbedder(http, "stub"),
+            ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
+            batch_size=16,
+            limit=None,
+            time_budget=60,
+        )
+
+    assert events == [first, second, third, first, second, third, "embed", second, third]
+    assert result.initial.attempted == 3
+    assert result.before_embedding.deleted == 1
+    assert result.after_embedding.attempted == 2
+    assert result.after_embedding.deleted == 1
+    assert result.cleanup_pending == 1
+    assert result.drain.ready == int(not provider_pause)
+    assert db.execute(
+        "SELECT document_id FROM public.product_embedding_revisions WHERE NOT is_current"
+    ).fetchall() == [(third,)]
+
+
+def test_lifecycle_budget_exhaustion_keeps_retired_and_pending_work(harness):
+    db, _, _ = harness
+    with db.transaction():
+        reconcile(db, "victory", {"01": "Old milk"})
+        reconcile(db, "victory", {"01": "New milk"})
+    services = EmbeddingServices(db)
+    with httpx.Client(transport=httpx.MockTransport(services)) as http:
+        result = worker.run_embedding_cycle(
+            db,
+            NvidiaEmbedder(http, "stub"),
+            ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
+            batch_size=16,
+            limit=None,
+            time_budget=0,
+        )
+    assert result.initial.attempted == result.drain.claimed == 0
+    assert result.cleanup_pending == 1
+    assert db.execute(
+        "SELECT status FROM public.product_embedding_revisions WHERE is_current"
+    ).fetchone() == ("pending",)
+    assert not services.batches and not services.writes
+
+
+def test_cycle_after_refresh_and_scoped_backfill_preserves_ready_mapping(harness):
+    from ingestor.embeddings.text import CONTRACT
+    from ingestor.repository.embeddings import backfill_page
+
+    db, _, _ = harness
+    first = admit_run(db, ("victory",))
+    assert execute(harness, first.id, lambda chain, *_: FixtureProvider(chain))[0] == 0
+    db.execute(
+        "INSERT INTO public.products(chain_id,item_code,item_name,sample_count,run_id) "
+        "VALUES ('victory','000','Removed',1,%s)",
+        (first.id,),
+    )
+    with db.transaction():
+        reconcile(db, "victory", {"007": "Old product name", "000": "Removed"})
+
+    services = EmbeddingServices(db)
+    assert services.drain().ready == 2
+    assert len(services.rows) == 2
+    old_ids = set(services.rows)
+    second = admit_run(db, ("victory",))
+    assert execute(harness, second.id, lambda chain, *_: FixtureProvider(chain))[0] == 0
+
+    custom = replace(CONTRACT, model="test/custom-embed", revision=2)
+    assert backfill_page(db, 10, name_terms=("fixture",), contract=custom).registered == 1
+    assert db.execute("SELECT document_id FROM public.ready_product_embeddings").fetchall() == []
+
+    failed_once = False
+
+    def remote(request):
+        nonlocal failed_once
+        if not failed_once and request.url.path.endswith("/entities/delete"):
+            failed_once = True
+            return httpx.Response(503)
+        return services(request)
+
+    with httpx.Client(transport=httpx.MockTransport(remote)) as http:
+        result = worker.run_embedding_cycle(
+            db,
+            NvidiaEmbedder(http, "stub"),
+            ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
+            batch_size=16,
+            limit=None,
+            time_budget=60,
+        )
+
+    assert result.before_embedding.deleted == 1
+    assert result.drain.ready == 1 and result.cleanup_pending == 0
+    (replacement,) = services.rows
+    assert replacement not in old_ids
+    assert len(services.rows[replacement]["vector2048"]) == 2048
+    assert len(services.rows[replacement]["vector768"]) == 768
+    assert services.models[-1] == custom.model
+    assert db.execute(
+        "SELECT item_code, document_id FROM public.ready_product_embeddings"
+    ).fetchall() == [("007", replacement)]

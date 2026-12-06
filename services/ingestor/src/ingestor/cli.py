@@ -11,7 +11,12 @@ from .chains import CHAINS
 from .config import ConfigurationError, load_settings, parse_embedding_name_terms
 from .embeddings.backfill import run_embedding_backfill
 from .embeddings.filtered import run_filtered_backfill
-from .embeddings.worker import DEFAULT_DRAIN_LIMIT, run_embedding_drain
+from .embeddings.worker import (
+    DEFAULT_DRAIN_LIMIT,
+    DEFAULT_DRAIN_SECONDS,
+    MAX_DRAIN_SECONDS,
+    run_embedding_drain,
+)
 from .environment import EnvironmentFileError, load_environment
 from .logging import create_logger
 from .logging.types import Transport
@@ -50,6 +55,16 @@ def _embedding_limit(value: str) -> int:
         raise argparse.ArgumentTypeError("Embedding count must be 1..1000") from None
 
 
+def _drain_seconds(value: str) -> int:
+    try:
+        seconds = int(value)
+        if 1 <= seconds <= MAX_DRAIN_SECONDS:
+            return seconds
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError(f"Budget must be 1..{MAX_DRAIN_SECONDS} seconds")
+
+
 def _chains(value: str) -> tuple[str, ...]:
     ids = tuple(part.strip() for part in value.split(","))
     known = {chain.id for chain in CHAINS}
@@ -83,8 +98,17 @@ def _parser() -> argparse.ArgumentParser:
         "pilot", help="Validate production collection without database writes"
     )
     pilot.add_argument("--chains", type=_chains)
-    embeddings = commands.add_parser("embeddings-drain", help="Resume due product embedding work")
-    embeddings.add_argument("--limit", type=_embedding_limit, default=DEFAULT_DRAIN_LIMIT)
+    embeddings = commands.add_parser(
+        "embeddings-drain", help="Clean retired vectors and resume due embedding work"
+    )
+    drain_limit = embeddings.add_mutually_exclusive_group()
+    drain_limit.add_argument("--limit", type=_embedding_limit, default=DEFAULT_DRAIN_LIMIT)
+    drain_limit.add_argument(
+        "--all-due", action="store_true", help="Drain until idle or time is up"
+    )
+    embeddings.add_argument(
+        "--time-budget-seconds", type=_drain_seconds, default=DEFAULT_DRAIN_SECONDS
+    )
     backfill = commands.add_parser("embeddings-backfill", help="Queue pages of existing products")
     backfill.add_argument("--page-size", type=_embedding_limit, default=250)
     backfill.add_argument("--pages", type=_embedding_limit, default=4)
@@ -180,7 +204,12 @@ def main(
                     contract=settings.embedding.contract,
                 )
             return run_embedding_drain(
-                connect, process, settings.embedding_batch_size, logger, limit=args.limit
+                connect,
+                process,
+                settings.embedding_batch_size,
+                logger,
+                limit=None if args.all_due else args.limit,
+                time_budget=args.time_budget_seconds,
             )
         if args.command in ("refresh", "scheduled"):
             execution_id = process.get("GITHUB_RUN_ID", "")

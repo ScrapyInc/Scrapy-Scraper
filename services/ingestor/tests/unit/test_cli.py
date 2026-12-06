@@ -124,8 +124,8 @@ def test_embeddings_drain_dispatches_with_bootstrapped_configuration(monkeypatch
 
     calls = []
 
-    def drain(connect, env, batch_size, logger, *, limit):
-        calls.append((connect, env, batch_size, limit))
+    def drain(connect, env, batch_size, logger, *, limit, time_budget):
+        calls.append((connect, env, batch_size, limit, time_budget))
         return 1
 
     monkeypatch.setattr(cli, "run_embedding_drain", drain)
@@ -134,7 +134,16 @@ def test_embeddings_drain_dispatches_with_bootstrapped_configuration(monkeypatch
         cli.main(["embeddings-drain", "--limit", "12"], env=env, connection_factory=object()) == 1
     )
     assert len(calls) == 1
-    assert calls[0][1:] == (env, 8, 12)
+    assert calls[0][1:] == (env, 8, 12, 60)
+    assert (
+        cli.main(
+            ["embeddings-drain", "--all-due", "--time-budget-seconds", "10200"],
+            env=env,
+            connection_factory=object(),
+        )
+        == 1
+    )
+    assert calls[-1][1:] == (env, 8, None, 10200)
 
 
 def test_after_refresh_drain_is_opt_in(monkeypatch):

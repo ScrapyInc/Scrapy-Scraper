@@ -109,6 +109,29 @@ def retire_removed(connection: psycopg.Connection, chain_id: str) -> None:
     )
 
 
+def retired_document_page(
+    connection: psycopg.Connection, after: int, limit: int
+) -> tuple[int, ...]:
+    return tuple(
+        document_id
+        for (document_id,) in connection.execute(
+            """
+            SELECT document_id FROM public.product_embedding_revisions
+            WHERE NOT is_current AND NOT vector_write_unresolved AND document_id > %s
+            ORDER BY document_id LIMIT %s
+            """,
+            (after, limit),
+        )
+    )
+
+
+def retired_vector_counts(connection: psycopg.Connection) -> tuple[int, int]:
+    return connection.execute(
+        "SELECT count(*), count(*) FILTER (WHERE vector_write_unresolved) "
+        "FROM public.product_embedding_revisions WHERE NOT is_current"
+    ).fetchone()
+
+
 def delete_retired_revision(connection: psycopg.Connection, document_id: int) -> bool:
     """Remove the retired revision after the caller confirms remote deletion."""
     row = connection.execute(
