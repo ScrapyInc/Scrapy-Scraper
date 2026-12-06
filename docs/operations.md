@@ -146,10 +146,12 @@ outstanding requests have settled. Keep each PostgreSQL revision queue paired
 with its original Zilliz collection.
 
 A price-only refresh keeps the document ID, current revision and work status.
-A refresh that changes text allocates a fresh ID. Superseded Zilliz rows can
-persist after refresh or delayed writes. Track their growth and follow the
-collection's retention rules before any cleanup. For rollback, pause drains
-and consumption of ready mappings, then revert the writer while preserving
+A refresh that changes text allocates a fresh ID under the product's current
+contract. The drain attempts retired vector deletion twice before embedding and
+retries remaining failures once afterward. It keeps any unconfirmed deletion
+in PostgreSQL for a later run. The final summary includes the count of retired
+rows with unresolved writes. For rollback, pause drains and consumption of
+ready mappings, then revert the writer while preserving
 the embedding tables and sequence. Run a fresh backfill with the embedding-aware
 writer before resuming use of ready mappings. Use migration rollback only after
 coordinating database and collection state under the same retention rules.
