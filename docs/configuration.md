@@ -76,3 +76,19 @@ indexes before upserting or deleting. The cluster credential needs collection
 and index description privileges and permission to upsert, delete, and get
 entities. See
 [the database guide](database.md#product-embedding-work) for the ID allocation.
+
+## Market identities
+
+[`contracts/market-identities.json`](../contracts/market-identities.json) is the
+versioned, non-secret list of scraper chain identities and feed assignments.
+`schemaVersion` identifies the manifest format. Pin a Git revision when consuming
+the manifest. Feed assignments refer to stable chain IDs and carry the same
+uppercase country code as their chain. The Israeli Carrefour chain ID remains
+reserved with no active feed.
+
+When adding a feed, update the typed registry in `ingestor.chains` and regenerate
+the manifest from the repository root using the local Python 3.12 environment.
+
+```powershell
+& .venv312/Scripts/python.exe -c 'import json; from pathlib import Path; from ingestor.config import load_settings; Path("contracts/market-identities.json").write_text(json.dumps(load_settings({}).market_manifest(), indent=2) + chr(10), encoding="utf-8")'
+```

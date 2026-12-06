@@ -91,6 +91,8 @@ class PublishedProvider:
             raise SourceError("SOURCE_DEFERRED")
         if chain not in _SOURCES or chain not in settings.enabled_chains:
             raise SourceError("CHAIN_DISABLED")
+        if settings.feed(chain).chain_id != chain:
+            raise SourceError("FEED_CHAIN_MISMATCH")
         self.chain = chain
         self.source_chain_id, self._family, self._username = _SOURCES[chain]
         self._base = "https://" + _HOSTS[self._family]
