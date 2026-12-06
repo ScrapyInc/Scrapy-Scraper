@@ -49,10 +49,19 @@ class Capture:
 class FixtureProvider:
     source_chain_id = "7290000000000"
 
-    def __init__(self, chain, *, action=None, listing_error=False, close_error=False):
+    def __init__(
+        self,
+        chain,
+        *,
+        action=None,
+        listing_error=False,
+        close_error=False,
+        title="Private fixture product",
+    ):
         self.chain, self.action = chain, action
         self.listing_error, self.close_error = listing_error, close_error
         self.downloaded, self.closed = [], False
+        self.title = title
 
     def list_branches(self):
         if self.listing_error:
@@ -80,7 +89,7 @@ class FixtureProvider:
             (
                 f"<Root><ChainId>{self.source_chain_id}</ChainId><SubChainId>001</SubChainId>"
                 f"<StoreId>{ref.identity.store_id}</StoreId><Items><Item><ItemCode>007</ItemCode>"
-                "<ItemName>Private fixture product</ItemName>"
+                f"<ItemName>{self.title}</ItemName>"
                 f"<ItemPrice>{10 + int(ref.identity.store_id)}</ItemPrice>"
                 "<Quantity>60</Quantity><UnitQty>ml</UnitQty><bIsWeighted>0</bIsWeighted>"
                 "</Item></Items></Root>"
@@ -188,7 +197,91 @@ def test_repeat_refresh_keeps_same_barcode_separate_by_market(harness, monkeypat
         ("victory-es", "ES", "007", "11.0000", 3),
     ]
     assert first[0][-1] != first[1][-1]
+    services = EmbeddingServices(db)
+    services.drain()
+    assert {doc_id: row["country_code"] for doc_id, row in services.rows.items()} == {
+        first[0][-1]: "IL",
+        first[1][-1]: "ES",
+    }
+    assert db.execute(
+        "SELECT country_code, document_id FROM public.ready_product_embeddings "
+        "ORDER BY country_code"
+    ).fetchall() == [("ES", first[1][-1]), ("IL", first[0][-1])]
     assert refresh() == first
+    services.drain()
+    assert len(services.batches) == 1
+    assert len(services.writes) == 2
+
+
+def test_retag_resumes_after_refresh_and_audit_detects_wrong_country(harness):
+    from ingestor.embeddings.market import audit_countries, retag_country_page
+
+    db, _, _ = harness
+
+    def refresh(title):
+        run = admit_run(db, ("victory",))
+        provider = FixtureProvider("victory", title=title)
+        assert execute(harness, run.id, lambda *_: provider)[0] == 0
+
+    refresh("First title")
+    services = EmbeddingServices(db)
+    services.drain()
+    first_id = next(iter(services.rows))
+    saved_vectors = {
+        key: value for key, value in services.rows[first_id].items() if key.startswith("vector")
+    }
+    services.rows[first_id].pop("country_code")
+
+    with httpx.Client(transport=httpx.MockTransport(services)) as http:
+        store = ZillizVectorStore(http, "https://zilliz.test", "stub", "products")
+        store.validate_schema()
+        page = retag_country_page(db, store, after=0, limit=1)
+        assert page.next_after == first_id and not page.complete
+        assert services.rows[first_id] == {
+            "primary_key": first_id,
+            "country_code": "IL",
+            **saved_vectors,
+        }
+        assert len(services.batches) == 1
+
+        refresh("Changed title")
+        services.drain()
+        assert not audit_countries(db, store, page_size=1).passed
+        services.cleanup(first_id)
+        (current_id,) = services.rows
+        assert current_id > first_id
+        services.rows[current_id].pop("country_code")
+
+        page = retag_country_page(db, store, after=page.next_after, limit=1)
+        assert page.next_after == current_id
+        assert retag_country_page(db, store, after=current_id, limit=1).complete
+        assert services.rows[current_id]["country_code"] == "IL"
+        assert len(services.batches) == 2
+        assert audit_countries(db, store, page_size=1).passed
+
+        services.rows[current_id]["country_code"] = "ES"
+        audit = audit_countries(db, store, page_size=1)
+        assert not audit.passed
+        assert audit.markets["IL"]["wrong_country_count"] == 1
+
+        services.failure = "zilliz"
+        with pytest.raises(RemoteError, match="ZILLIZ_UNAVAILABLE"):
+            retag_country_page(db, store, after=first_id, limit=1)
+        services.failure = None
+        writes = len(services.writes)
+        assert not retag_country_page(db, store, after=first_id, limit=1).updated_count
+        assert len(services.writes) == writes
+        assert db.execute(
+            "SELECT vector_write_unresolved FROM public.product_embedding_revisions "
+            "WHERE document_id=%s",
+            (current_id,),
+        ).fetchone() == (True,)
+        assert audit_countries(db, store, page_size=1).passed
+
+        del services.rows[current_id]
+        audit = audit_countries(db, store, page_size=1)
+        assert not audit.passed
+        assert audit.markets["IL"]["missing_count"] == 1
 
 
 def test_worker_rejects_conflicting_market_without_replacing_catalog(harness, monkeypatch):
@@ -507,6 +600,11 @@ class EmbeddingServices:
                 "autoId": False,
                 "fields": [
                     {"name": "primary_key", "type": "Int64", "autoId": False, "primaryKey": True},
+                    {
+                        "name": "country_code",
+                        "type": "VarChar",
+                        "params": [{"key": "max_length", "value": "2"}],
+                    },
                     *[
                         {
                             "name": name,
@@ -531,7 +629,21 @@ class EmbeddingServices:
             data = {"deleteCount": int(removed is not None)}
         elif path.endswith("/entities/get"):
             assert body["consistencyLevel"] == "Strong"
-            data = [{"primary_key": key} for key in body["id"] if key in self.rows]
+            data = [
+                {field: self.rows[key].get(field) for field in body["outputFields"]}
+                for key in body["id"]
+                if key in self.rows
+            ]
+        elif path.endswith("/entities/query"):
+            country = body["filter"].partition('"')[2].rstrip('"')
+            data = [
+                {
+                    "count(*)": sum(
+                        not country or row.get("country_code") == country
+                        for row in self.rows.values()
+                    )
+                }
+            ]
         else:
             assert path.endswith("/entities/upsert")
             (row,) = body["data"]
@@ -539,7 +651,10 @@ class EmbeddingServices:
             if self.before_write is not None:
                 self.before_write()
             self.writes.append(document)
-            self.rows[document] = row
+            if body.get("partialUpdate"):
+                self.rows[document].update(row)
+            else:
+                self.rows[document] = row
             if self.failure == "zilliz":
                 raise httpx.ReadTimeout("fixture: write committed before response")
             data = {"upsertCount": 1, "upsertIds": [str(document)]}

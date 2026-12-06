@@ -1,5 +1,8 @@
 """Validate and write to the existing Zilliz Cloud collection via REST v2."""
 
+import re
+from collections.abc import Sequence
+
 import httpx
 
 from .client import Vectors
@@ -18,6 +21,12 @@ def _objects(value: object) -> list[dict]:
     if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
         raise _schema_error()
     return value
+
+
+def _require_country(country_code: str) -> str:
+    if not isinstance(country_code, str) or not re.fullmatch(r"[A-Z]{2}", country_code):
+        raise RemoteError("ZILLIZ_COUNTRY_INVALID", kind="pause")
+    return country_code
 
 
 class ZillizVectorStore:
@@ -67,6 +76,19 @@ class ZillizVectorStore:
         ) != ("primary_key", "Int64", False):
             raise _schema_error()
 
+        countries = [field for field in fields if field.get("name") == "country_code"]
+        if len(countries) != 1 or countries[0].get("type") != "VarChar":
+            raise _schema_error()
+        params = countries[0].get("params")
+        if isinstance(params, dict):
+            lengths = [params.get("max_length")]
+        else:
+            lengths = [p.get("value") for p in _objects(params) if p.get("key") == "max_length"]
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,5}", str(lengths[0])):
+            raise _schema_error()
+        if int(lengths[0]) < 2:
+            raise _schema_error()
+
         for name, dimensions in _FIELDS.items():
             matches = [field for field in fields if field.get("name") == name]
             if len(matches) != 1 or matches[0].get("type") != "FloatVector":
@@ -92,14 +114,21 @@ class ZillizVectorStore:
                 raise _schema_error()
         self._validated = True
 
-    def upsert(self, document_id: int, vectors: Vectors) -> None:
+    def upsert(self, document_id: int, vectors: Vectors, *, country_code: str) -> None:
+        self._upsert(
+            document_id,
+            country_code,
+            {"vector2048": vectors.full, "vector768": vectors.short},
+        )
+
+    def _upsert(self, document_id: int, country_code: str, vectors: dict) -> None:
         if not self._validated:
             raise _schema_error()
+        country_code = _require_country(country_code)
         data = self._request(
             "entities/upsert",
-            data=[
-                {"primary_key": document_id, "vector2048": vectors.full, "vector768": vectors.short}
-            ],
+            data=[{"primary_key": document_id, "country_code": country_code, **vectors}],
+            **({} if vectors else {"partialUpdate": True}),
         )
         if (
             not isinstance(data, dict)
@@ -108,6 +137,45 @@ class ZillizVectorStore:
             or data.get("upsertIds") not in ([document_id], [str(document_id)])
         ):
             raise RemoteError("ZILLIZ_UPSERT_UNCONFIRMED")
+
+    def _get(self, ids: Sequence[int], *fields: str) -> dict[int, dict]:
+        wanted = {str(document_id): document_id for document_id in ids}
+        rows = _objects(
+            self._request(
+                "entities/get",
+                id=list(ids),
+                outputFields=["primary_key", *fields],
+                consistencyLevel="Strong",
+            )
+        )
+        result = {}
+        for row in rows:
+            key = wanted.get(str(row.get("primary_key")))
+            if key is None or key in result or any(field not in row for field in fields):
+                raise RemoteError("ZILLIZ_RESPONSE_INVALID")
+            result[key] = row | {"primary_key": key}
+        return result
+
+    def countries(self, ids: Sequence[int]) -> dict[int, str | None]:
+        return {key: row["country_code"] for key, row in self._get(ids, "country_code").items()}
+
+    def retag_source(self, document_id: int) -> dict:
+        if not self._validated:
+            raise _schema_error()
+        before = self._get([document_id], "country_code", *_FIELDS).get(document_id)
+        if before is None or any(
+            not isinstance(before[field], list) or len(before[field]) != size
+            for field, size in _FIELDS.items()
+        ):
+            raise RemoteError("ZILLIZ_RETAG_SOURCE_INVALID")
+        return before
+
+    def retag(self, document_id: int, country_code: str, before: dict) -> None:
+        """Update only the country on an existing entity and verify both stored vectors."""
+        self._upsert(document_id, country_code, {})
+        after = self._get([document_id], "country_code", *_FIELDS).get(document_id)
+        if after != (before | {"country_code": country_code}):
+            raise RemoteError("ZILLIZ_RETAG_UNCONFIRMED")
 
     def delete(self, document_id: int) -> None:
         if not self._validated:
@@ -128,10 +196,16 @@ class ZillizVectorStore:
         if remaining != []:
             raise RemoteError("ZILLIZ_DELETE_UNCONFIRMED")
 
-    def row_count(self) -> int:
+    def row_count(self, country_code: str | None = None) -> int:
+        expression = (
+            "" if country_code is None else f'country_code == "{_require_country(country_code)}"'
+        )
         data = _objects(
             self._request(
-                "entities/query", filter="", outputFields=["count(*)"], consistencyLevel="Strong"
+                "entities/query",
+                filter=expression,
+                outputFields=["count(*)"],
+                consistencyLevel="Strong",
             )
         )
         if len(data) != 1 or type(data[0].get("count(*)")) is not int:

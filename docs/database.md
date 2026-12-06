@@ -445,3 +445,74 @@ remaining null product countries from their chain and aborts with per-chain
 counts when it finds conflicts. It then requires both columns and enforces
 chain/country agreement with a foreign key. Its rollback removes the new
 constraints and retains stored country values.
+
+## Country-aware vector rollout
+
+The embedding worker expects an explicit filterable `country_code` VarChar
+field with room for two letters, the existing explicit Int64 `primary_key`,
+and the existing COSINE indexes on `vector2048` and `vector768`. The worker
+copies country from PostgreSQL and writes it with both vectors under its
+document lease. The field is metadata and stays outside the embedding input.
+
+For an approved rollout, pause older embedding writers and let outstanding
+requests settle. Expand the existing collection with a nullable scalar
+`country_code` on a cluster that supports in-place schema expansion and
+partial updates. Confirm the collection and PostgreSQL revision queue are
+paired. If the collection cannot support this operation, use a reviewed
+collection migration that copies both stored vectors and their explicit
+document IDs before switching the reader. [Zilliz schema expansion](https://docs.zilliz.com/docs/add-fields-to-an-existing-collection) ·
+[Zilliz partial upsert](https://docs.zilliz.com/reference/restful/upsert-v2)
+
+After PostgreSQL country enforcement, point `DATABASE_URL`, `ZILLIZ_URI`,
+`ZILLIZ_TOKEN`, and `ZILLIZ_COLLECTION` at the paired deployment. Use a direct
+or session-pooled PostgreSQL connection with the ingestor role. The commands
+use only PostgreSQL and Zilliz. For example, run a bounded page and resume
+at the last logged `next_after` until `complete` is true.
+
+```sh
+python -m ingestor.cli embeddings-retag-country --page-size 100 --pages 2
+python -m ingestor.cli embeddings-retag-country --page-size 100 --pages 2 --after 4503599627370595
+python -m ingestor.cli embeddings-audit-country
+```
+
+The retag command visits only current ready IDs. It takes the existing
+document lock and rechecks SQL readiness before writing. A strong read
+checks the original dimensions, a partial upsert touches the scalar field,
+and a second strong read compares both saved vectors and the new tag. An
+ambiguous write retains the retirement fence until the outcome is settled. A failed
+page can be replayed from its starting cursor. A newer revision uses a fresh
+ID and the country-aware worker supplies its tag. Use a second pass from
+`--after 0` to cover any lower IDs that became ready during the initial pass.
+
+The audit has no write permissions requirement in Zilliz. It pairs SQL IDs
+with strongly read vector tags, compares per-country and total collection
+counts, and exits nonzero on a mismatch. The collection used as the binding
+must contain only the current ready membership by the time the audit passes.
+Drain retired-vector cleanup first and investigate unresolved writes before
+handling them. Pause refreshes, embedding drains and other writers for the
+final audit so that the SQL and Zilliz reads see a stable membership. The
+report includes pending and failed revisions and separately counts products
+without a current revision, split by whether they have a title or description.
+
+### Search API handoff
+
+Use market identity manifest version 1. Query products and
+`ready_product_embeddings` by `country_code`. Apply the same country filter
+to the Zilliz search before its result limit for either vector field, then
+resolve results through the scoped SQL ready view. Confirm the search role can
+read the view and that the API collection credential can search the nominated
+collection. Record the collection name, manifest version, scoped reader
+permissions, and final country audit output with the deployment evidence.
+[Market identity manifest](../contracts/fixtures/market-identities.json) ·
+[Zilliz filtered search](https://docs.zilliz.com/docs/filtered-search)
+
+For rollback, disable the affected market in the reader and pause writers
+before rebinding. Re-enable the market only after restoring and verifying a
+country-scoped reader against the matching database and collection. Preserve
+the revision ID sequence and stored vector values. If reverting to an older
+catalog writer, roll back migration 014 before that writer resumes. Apply the
+rollback rules above for earlier SQL migrations if needed.
+
+Local verification used disposable PostgreSQL and mocked Zilliz responses.
+Live filtered retrieval on the deployed cluster and API binding verification
+remain unverified.

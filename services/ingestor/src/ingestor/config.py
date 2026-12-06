@@ -195,22 +195,26 @@ def load_settings(
 
 
 @dataclass(frozen=True, slots=True)
-class EmbeddingServiceSettings:
-    nvidia_api_key: str = field(repr=False)
+class VectorStoreSettings:
     zilliz_uri: str = field(repr=False)
     zilliz_token: str = field(repr=False)
     zilliz_collection: str
 
 
-def load_embedding_service_settings(env: Mapping[str, str]) -> EmbeddingServiceSettings:
-    def required(name: str) -> str:
-        value = env.get(name, "").strip()
-        if not value:
-            raise ConfigurationError(f"{name} is required")
-        return value
+@dataclass(frozen=True, slots=True)
+class EmbeddingServiceSettings(VectorStoreSettings):
+    nvidia_api_key: str = field(repr=False)
 
-    nvidia_key = required("NVIDIA_NIM_KEY")
-    zilliz_uri = required("ZILLIZ_URI")
+
+def _required(env: Mapping[str, str], name: str) -> str:
+    value = env.get(name, "").strip()
+    if not value:
+        raise ConfigurationError(f"{name} is required")
+    return value
+
+
+def load_vector_store_settings(env: Mapping[str, str]) -> VectorStoreSettings:
+    zilliz_uri = _required(env, "ZILLIZ_URI")
     try:
         parsed = urlsplit(zilliz_uri)
         if (
@@ -226,6 +230,14 @@ def load_embedding_service_settings(env: Mapping[str, str]) -> EmbeddingServiceS
         _ = parsed.port
     except ValueError:
         raise ConfigurationError("ZILLIZ_URI must be an HTTPS cluster endpoint") from None
+    return VectorStoreSettings(
+        zilliz_uri.rstrip("/"), _required(env, "ZILLIZ_TOKEN"), _required(env, "ZILLIZ_COLLECTION")
+    )
+
+
+def load_embedding_service_settings(env: Mapping[str, str]) -> EmbeddingServiceSettings:
+    nvidia_key = _required(env, "NVIDIA_NIM_KEY")
+    store = load_vector_store_settings(env)
     return EmbeddingServiceSettings(
-        nvidia_key, zilliz_uri.rstrip("/"), required("ZILLIZ_TOKEN"), required("ZILLIZ_COLLECTION")
+        store.zilliz_uri, store.zilliz_token, store.zilliz_collection, nvidia_key
     )

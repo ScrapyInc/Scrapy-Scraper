@@ -71,8 +71,8 @@ the launching process. The examples below use placeholders.
 | ZILLIZ_COLLECTION | Existing collection name such as products |
 
 The adapter uses the pinned HTTP client already installed by the ingestor.
-It checks explicit INT64 IDs and both vector fields and their AUTOINDEX/COSINE
-indexes before upserting or deleting. The cluster credential needs collection
+It checks explicit INT64 IDs, the scalar country field, and both vector fields
+and their AUTOINDEX/COSINE indexes before upserting or deleting. The cluster credential needs collection
 and index description privileges and permission to upsert, delete, and get
 entities. See
 [the database guide](database.md#product-embedding-work) for the ID allocation.

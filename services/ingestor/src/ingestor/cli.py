@@ -11,6 +11,7 @@ from .chains import CHAINS
 from .config import ConfigurationError, load_settings, parse_embedding_name_terms
 from .embeddings.backfill import run_embedding_backfill
 from .embeddings.filtered import run_filtered_backfill
+from .embeddings.market import run_country_operation
 from .embeddings.worker import (
     DEFAULT_DRAIN_LIMIT,
     DEFAULT_DRAIN_SECONDS,
@@ -26,7 +27,13 @@ from .runs.manual import run_manual
 from .runs.schedule import run_scheduled
 from .runs.worker import ConnectionFactory, ProviderFactory
 
-_EMBEDDING_COMMANDS = ("embeddings-drain", "embeddings-backfill", "embeddings-backfill-by-name")
+_COUNTRY_COMMANDS = ("embeddings-retag-country", "embeddings-audit-country")
+_EMBEDDING_COMMANDS = (
+    "embeddings-drain",
+    "embeddings-backfill",
+    "embeddings-backfill-by-name",
+    *_COUNTRY_COMMANDS,
+)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -53,6 +60,12 @@ def _embedding_limit(value: str) -> int:
         return limit
     except ValueError:
         raise argparse.ArgumentTypeError("Embedding count must be 1..1000") from None
+
+
+def _document_cursor(value: str) -> int:
+    if re.fullmatch(r"[0-9]{1,16}", value) and int(value) <= 2**53 - 1:
+        return int(value)
+    raise argparse.ArgumentTypeError("Invalid document cursor")
 
 
 def _drain_seconds(value: str) -> int:
@@ -120,6 +133,16 @@ def _parser() -> argparse.ArgumentParser:
         "--name-terms", required=True, type=_name_terms, help="Comma-separated whole name tokens"
     )
     filtered.add_argument("--dry-run", action="store_true", help="Count matches without writing")
+    retag = commands.add_parser(
+        "embeddings-retag-country", help="Resume in-place country tagging for ready vectors"
+    )
+    retag.add_argument("--after", type=_document_cursor, default=0)
+    retag.add_argument("--page-size", type=_embedding_limit, default=100)
+    retag.add_argument("--pages", type=_embedding_limit, default=1)
+    audit = commands.add_parser(
+        "embeddings-audit-country", help="Compare current SQL and Zilliz country membership"
+    )
+    audit.add_argument("--page-size", type=_embedding_limit, default=250)
     return parser
 
 
@@ -184,6 +207,16 @@ def main(
                     error_code=str(error),
                 )
                 return 2
+            if args.command in _COUNTRY_COMMANDS:
+                return run_country_operation(
+                    connect,
+                    process,
+                    logger,
+                    audit=args.command == "embeddings-audit-country",
+                    page_size=args.page_size,
+                    pages=getattr(args, "pages", 1),
+                    after=getattr(args, "after", 0),
+                )
             if args.command == "embeddings-backfill":
                 return run_embedding_backfill(
                     connect,

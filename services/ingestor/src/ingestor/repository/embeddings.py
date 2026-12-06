@@ -109,6 +109,60 @@ def retire_removed(connection: psycopg.Connection, chain_id: str) -> None:
     )
 
 
+def ready_country_page(
+    connection: psycopg.Connection, after: int, limit: int
+) -> tuple[tuple[int, str], ...]:
+    return tuple(
+        connection.execute(
+            "SELECT document_id,country_code FROM public.ready_product_embeddings "
+            "WHERE document_id > %s ORDER BY document_id LIMIT %s",
+            (after, limit),
+        )
+    )
+
+
+def ready_country(connection: psycopg.Connection, document_id: int) -> str | None:
+    row = connection.execute(
+        "SELECT country_code FROM public.ready_product_embeddings WHERE document_id=%s",
+        (document_id,),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def country_catalog_counts(connection: psycopg.Connection) -> dict[str, dict[str, int]]:
+    rows = connection.execute(
+        """
+        SELECT chain.country_code,
+               count(*) FILTER (WHERE product.country_code IS DISTINCT FROM chain.country_code
+                                OR product.country_code IS NULL),
+               count(*) FILTER (WHERE revision.status = 'pending'),
+               count(*) FILTER (WHERE revision.status = 'failed'),
+               count(*) FILTER (WHERE revision.status = 'ready'),
+               count(*) FILTER (WHERE revision.status IS NULL AND
+                   coalesce(product.item_name, '') !~ '[^[:space:]]' AND
+                   coalesce(product.manufacture_item_description, '') !~ '[^[:space:]]'),
+               count(*) FILTER (WHERE revision.status IS NULL AND
+                   (coalesce(product.item_name, '') ~ '[^[:space:]]' OR
+                    coalesce(product.manufacture_item_description, '') ~ '[^[:space:]]'))
+        FROM public.products AS product
+        LEFT JOIN public.chains AS chain ON chain.id = product.chain_id
+        LEFT JOIN public.product_embedding_revisions AS revision
+            ON revision.chain_id = product.chain_id AND revision.item_code = product.item_code
+            AND revision.is_current
+        GROUP BY chain.country_code
+        """
+    )
+    keys = (
+        "invalid_product_count",
+        "pending_count",
+        "failed_count",
+        "ready_count",
+        "no_title_or_description_count",
+        "unenrolled_count",
+    )
+    return {country or "unknown": dict(zip(keys, counts, strict=True)) for country, *counts in rows}
+
+
 def retired_document_page(
     connection: psycopg.Connection, after: int, limit: int
 ) -> tuple[int, ...]:
@@ -171,6 +225,7 @@ class ClaimedEmbedding:
     fingerprint: str
     attempts: int
     token: UUID = field(repr=False)
+    country_code: str
     contract: EmbeddingContract = CONTRACT
 
 
@@ -194,6 +249,26 @@ def begin_vector_write(connection: psycopg.Connection, job: ClaimedEmbedding) ->
             "UPDATE public.product_embedding_revisions SET vector_write_unresolved=true "
             "WHERE document_id=%s",
             (job.document_id,),
+        )
+        return row[0]
+
+
+def begin_ready_vector_write(connection: psycopg.Connection, document_id: int) -> bool | None:
+    """Mark an in-place write before HTTP so ambiguous outcomes block retirement cleanup."""
+    _require_idle(connection)
+    with connection.transaction():
+        _timeouts(connection)
+        row = connection.execute(
+            "SELECT vector_write_unresolved FROM public.product_embedding_revisions "
+            "WHERE document_id=%s AND is_current AND status='ready' FOR UPDATE",
+            (document_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        connection.execute(
+            "UPDATE public.product_embedding_revisions SET vector_write_unresolved=true "
+            "WHERE document_id=%s",
+            (document_id,),
         )
         return row[0]
 
@@ -236,9 +311,10 @@ def claim_due(
             UPDATE public.product_embedding_revisions AS revision
             SET lease_token = %(token)s, lease_expires_at = statement_timestamp() + %(lease)s,
                 attempts = attempts + 1
-            FROM due
-            WHERE revision.document_id = due.document_id
-            RETURNING revision.document_id, passage, fingerprint, attempts, lease_token, contract
+            FROM due, public.chains AS chain
+            WHERE revision.document_id = due.document_id AND revision.chain_id = chain.id
+            RETURNING revision.document_id, passage, fingerprint, attempts, lease_token,
+                      chain.country_code, contract
             """,
             {
                 "ids": None if document_ids is None else list(document_ids),
