@@ -86,3 +86,4 @@ def test_retry_after_and_error_response_is_sanitized():
         with pytest.raises(RemoteError, match="^NVIDIA_UNAVAILABLE$") as error:
             NvidiaEmbedder(http, "stub").embed_batch(["one"])
     assert error.value.retry_after == 27
+    assert error.value.http_status == 429

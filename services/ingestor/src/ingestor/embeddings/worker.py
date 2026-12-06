@@ -43,6 +43,8 @@ class DrainResult:
     stale: int = 0
     contract_mismatches: int = 0
     stopped_for: str | None = None
+    remote_http_status: int | None = None
+    remote_transport_error: str | None = None
 
 
 class _DrainBudgetReached(Exception):
@@ -173,6 +175,8 @@ def drain(
             for job in outstanding.values():
                 finish(job, "pending", _retry_delay(job, error))
             result.stopped_for = str(error)
+            result.remote_http_status = error.http_status
+            result.remote_transport_error = error.transport_error
             break
 
     return result

@@ -82,6 +82,8 @@ def run_filtered_backfill(
                         retry_count=result.retry,
                         stale_count=result.stale,
                         error_code=result.stopped_for,
+                        remote_http_status=result.remote_http_status,
+                        remote_transport_error=result.remote_transport_error,
                     )
                     if result.stopped_for:
                         stopped_for = result.stopped_for
