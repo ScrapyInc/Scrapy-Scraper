@@ -42,6 +42,36 @@ def test_manufacturer_and_package_alone_are_ineligible():
     assert embedding_text({"item_name": "\t", "manufacture_name": "Dairy", "quantity": "1"}) is None
 
 
+def test_default_passage_matches_the_fingerprint_of_existing_revisions():
+    passage = embedding_text(
+        {
+            "item_name": "Milk",
+            "manufacture_name": "Dairy",
+            "manufacture_item_description": "Milk",
+            "quantity": "1",
+            "unit_qty": "L",
+        }
+    )
+    assert passage == "Milk\nDairy\n1 L"
+    assert (
+        fingerprint(passage) == "44ba94fbf42c0e8234740739e69e261effcb721cf3ac99ad50a9e7ab38fd7647"
+    )
+
+
+def test_custom_passage_uses_only_selected_fields_in_order():
+    fields = {
+        "item_name": "Milk",
+        "manufacture_name": "Dairy",
+        "manufacture_item_description": "Milk",
+        "quantity": "1",
+        "unit_qty": "L",
+    }
+    contract = EmbeddingContract(
+        product_fields=("unit_qty", "quantity", "manufacture_item_description")
+    )
+    assert embedding_text(fields, contract) == "L 1\nMilk"
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -50,6 +80,8 @@ def test_manufacturer_and_package_alone_are_ineligible():
         {"input_type": "query"},
         {"dimensions": 1024},
         {"short_dimensions": 512},
+        {"product_fields": ("quantity", "unit_qty", "item_name")},
+        {"revision": 2},
     ],
 )
 def test_fingerprint_includes_each_part_of_embedding_contract(changes):

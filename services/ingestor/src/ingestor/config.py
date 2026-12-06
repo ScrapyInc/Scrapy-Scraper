@@ -1,15 +1,24 @@
 """Validate explicitly supplied process settings without opening configuration files."""
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from .chains import CHAINS, DEFERRED_CHAIN_IDS
+from .embeddings.text import CONTRACT, DEFAULT_PRODUCT_FIELDS, EmbeddingContract
+from .normalization import tokenize
 
 
 class ConfigurationError(ValueError):
     """A setting is missing or invalid; messages contain names, never values."""
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingSettings:
+    contract: EmbeddingContract = CONTRACT
+    name_terms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +36,7 @@ class Settings:
     log_env: str
     app_version: str
     embedding_batch_size: int = 16
+    embedding: EmbeddingSettings = field(default_factory=EmbeddingSettings)
 
 
 def _positive(
@@ -40,6 +50,39 @@ def _positive(
     except ValueError:
         limit = f" no greater than {maximum}" if maximum is not None else ""
         raise ConfigurationError(f"{name} must be a positive integer{limit}") from None
+
+
+def parse_embedding_name_terms(value: str) -> tuple[str, ...]:
+    groups = [tokenize(part) for part in value.split(",")]
+    if any(len(group) != 1 for group in groups):
+        raise ValueError("Provide a comma-separated list of single name tokens")
+    return tuple(dict.fromkeys(group[0] for group in groups))
+
+
+def load_embedding_settings(env: Mapping[str, str]) -> EmbeddingSettings:
+    model = env.get("EMBEDDING_MODEL", CONTRACT.model).strip()
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*(?:/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?", model):
+        raise ConfigurationError("EMBEDDING_MODEL must be a valid model identifier")
+
+    field_list = env.get("EMBEDDING_PRODUCT_FIELDS", ",".join(DEFAULT_PRODUCT_FIELDS))
+    product_fields = tuple(name.strip() for name in field_list.split(","))
+    if len(set(product_fields)) != len(product_fields) or any(
+        name not in DEFAULT_PRODUCT_FIELDS for name in product_fields
+    ):
+        raise ConfigurationError("EMBEDDING_PRODUCT_FIELDS must contain distinct supported fields")
+
+    revision = _positive(env, "EMBEDDING_REVISION", CONTRACT.revision)
+    terms = env.get("EMBEDDING_BACKFILL_NAME_TERMS", "").strip()
+    try:
+        name_terms = parse_embedding_name_terms(terms) if terms else ()
+    except ValueError:
+        raise ConfigurationError(
+            "EMBEDDING_BACKFILL_NAME_TERMS must contain comma-separated single name tokens"
+        ) from None
+    return EmbeddingSettings(
+        EmbeddingContract(model=model, product_fields=product_fields, revision=revision),
+        name_terms,
+    )
 
 
 def load_settings(
@@ -95,6 +138,7 @@ def load_settings(
         log_env=env.get("LOG_ENV", "development"),
         app_version=env.get("APP_VERSION") or env.get("GITHUB_SHA") or "unknown",
         embedding_batch_size=_positive(env, "EMBEDDING_BATCH_SIZE", 16),
+        embedding=load_embedding_settings(env),
     )
 
 

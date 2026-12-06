@@ -8,14 +8,13 @@ from threading import Event, current_thread, main_thread
 from uuid import UUID
 
 from .chains import CHAINS
-from .config import ConfigurationError, load_settings
+from .config import ConfigurationError, load_settings, parse_embedding_name_terms
 from .embeddings.backfill import run_embedding_backfill
 from .embeddings.filtered import run_filtered_backfill
 from .embeddings.worker import DEFAULT_DRAIN_LIMIT, run_embedding_drain
 from .environment import EnvironmentFileError, load_environment
 from .logging import create_logger
 from .logging.types import Transport
-from .normalization import tokenize
 from .providers.published import PublishedProvider
 from .repository.connection import DatabaseConnectionError, make_connection_factory
 from .runs.manual import run_manual
@@ -60,10 +59,10 @@ def _chains(value: str) -> tuple[str, ...]:
 
 
 def _name_terms(value: str) -> tuple[str, ...]:
-    groups = [tokenize(part) for part in value.split(",")]
-    if any(len(group) != 1 for group in groups):
-        raise argparse.ArgumentTypeError("Provide a comma-separated list of single name tokens")
-    return tuple(dict.fromkeys(group[0] for group in groups))
+    try:
+        return parse_embedding_name_terms(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def _parser() -> argparse.ArgumentParser:
