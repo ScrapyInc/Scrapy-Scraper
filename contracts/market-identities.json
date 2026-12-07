@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "chains": [
+    {
+      "id": "shufersal",
+      "countryCode": "IL"
+    },
+    {
+      "id": "carrefour",
+      "countryCode": "IL"
+    },
+    {
+      "id": "rami-levy",
+      "countryCode": "IL"
+    },
+    {
+      "id": "yochananof",
+      "countryCode": "IL"
+    },
+    {
+      "id": "osher-ad",
+      "countryCode": "IL"
+    },
+    {
+      "id": "victory",
+      "countryCode": "IL"
+    },
+    {
+      "id": "mahsanei-hashuk",
+      "countryCode": "IL"
+    },
+    {
+      "id": "hatzi-hinam",
+      "countryCode": "IL"
+    },
+    {
+      "id": "tiv-taam",
+      "countryCode": "IL"
+    },
+    {
+      "id": "keshet-teamim",
+      "countryCode": "IL"
+    }
+  ],
+  "feeds": [
+    {
+      "id": "shufersal",
+      "chainId": "shufersal",
+      "countryCode": "IL"
+    },
+    {
+      "id": "rami-levy",
+      "chainId": "rami-levy",
+      "countryCode": "IL"
+    },
+    {
+      "id": "yochananof",
+      "chainId": "yochananof",
+      "countryCode": "IL"
+    },
+    {
+      "id": "osher-ad",
+      "chainId": "osher-ad",
+      "countryCode": "IL"
+    },
+    {
+      "id": "victory",
+      "chainId": "victory",
+      "countryCode": "IL"
+    },
+    {
+      "id": "mahsanei-hashuk",
+      "chainId": "mahsanei-hashuk",
+      "countryCode": "IL"
+    },
+    {
+      "id": "hatzi-hinam",
+      "chainId": "hatzi-hinam",
+      "countryCode": "IL"
+    },
+    {
+      "id": "tiv-taam",
+      "chainId": "tiv-taam",
+      "countryCode": "IL"
+    },
+    {
+      "id": "keshet-teamim",
+      "chainId": "keshet-teamim",
+      "countryCode": "IL"
+    }
+  ]
+}

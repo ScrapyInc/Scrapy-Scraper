@@ -158,6 +158,7 @@ def run_worker(
 
                     for chain in owner.chains:
                         check()
+                        feed = settings.publication_feed(chain)
                         start_chain(connection, owner, chain)
                         chain_logger = logger.child(chain_id=chain)
                         chain_started, source, result, failure = clock(), None, None, None
@@ -201,6 +202,7 @@ def run_worker(
                             connection,
                             owner,
                             result,
+                            feed=feed,
                             logger=chain_logger,
                             failure_code=failure,
                             lease_seconds=settings.run_lease_seconds,

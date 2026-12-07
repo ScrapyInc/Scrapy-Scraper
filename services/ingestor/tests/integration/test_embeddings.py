@@ -82,15 +82,17 @@ def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
     apply_migrations(db, load_migrations(ROOT))
     run = admit_run(db, ("victory",))
     db.execute(
-        "INSERT INTO public.products (chain_id,item_code,item_name,sample_count,run_id) "
-        "VALUES ('victory','01','Milk',1,%s)",
+        "INSERT INTO public.products "
+        "(chain_id,item_code,item_name,sample_count,run_id,country_code) "
+        "VALUES ('victory','01','Milk',1,%s,'IL')",
         (run.id,),
     )
     with pytest.raises(ValueError, match="COHORT_UNAVAILABLE"):
         enroll_pilot(db)
     db.execute(
-        "INSERT INTO public.products (chain_id,item_code,item_name,sample_count,run_id) "
-        "VALUES ('victory','02',' Milk ',1,%s),('victory','03',' ',1,%s)",
+        "INSERT INTO public.products "
+        "(chain_id,item_code,item_name,sample_count,run_id,country_code) "
+        "VALUES ('victory','02',' Milk ',1,%s,'IL'),('victory','03',' ',1,%s,'IL')",
         (run.id, run.id),
     )
     cohort, pair = enroll_pilot(db)
@@ -108,7 +110,7 @@ def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
 
 def test_product_revisions_and_migration_preserve_catalog_contract(migration_db):
     db = migration_db
-    migrations = load_migrations(ROOT)
+    migrations = load_migrations(ROOT)[:11]
     apply_migrations(db, migrations[:6])
     run = admit_run(db, ("victory", "rami-levy"))
     db.execute(
@@ -180,8 +182,8 @@ def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_
     from ingestor.repository.embeddings import BackfillPage, backfill_page, queue_counts
 
     db = migration_db
-    migrations = load_migrations(ROOT)
-    apply_migrations(db, migrations)
+    migrations = load_migrations(ROOT)[:12]
+    apply_migrations(db, migrations[:11])
     run = admit_run(db, ("victory", "rami-levy"))
     db.execute(
         "INSERT INTO public.products (chain_id,item_code,item_name,quantity,unit_qty,"
@@ -191,6 +193,7 @@ def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_
         "('victory','003','Milk','01.50','L',1,%s)",
         (run.id, run.id, run.id),
     )
+    apply_migrations(db, migrations)
 
     with db.transaction():
         db.execute(
@@ -232,6 +235,7 @@ def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_
                 batch_size=16,
             )
         assert result.claimed == 0
+    rollback_migration(db, migrations, version="012")
     rollback_migration(db, migrations, version="011")
     rollback_migration(db, migrations, version="010")
     rollback_migration(db, migrations, version="009")
@@ -256,13 +260,17 @@ def test_contract_migration_preserves_legacy_revisions_and_blocks_lossy_rollback
         (fingerprint("Milk"),),
     ).fetchone()[0]
     assert apply_migrations(db, migrations[:10]) == ("010",)
-    (legacy_job,) = claim_due(db, 10)
-    assert legacy_job.document_id == legacy_id
-    assert legacy_job.contract == CONTRACT
+    assert db.execute(
+        "SELECT contract FROM public.product_embedding_revisions WHERE document_id=%s",
+        (legacy_id,),
+    ).fetchone() == (None,)
 
     custom = replace(CONTRACT, revision=2)
-    assert reconcile(db, "victory", {"01": "Milk"}, contract=custom) == 1
+    assert reconcile(db, "victory", {"02": "Cream"}, contract=custom) == 1
     with pytest.raises(psycopg.errors.RaiseException, match="CUSTOM_EMBEDDING_CONTRACTS_PRESENT"):
         rollback_migration(db, migrations, version="010")
-    (custom_job,) = claim_due(db, 10)
+    apply_migrations(db, migrations)
+    legacy_job, custom_job = sorted(claim_due(db, 10), key=lambda job: job.document_id)
+    assert legacy_job.document_id == legacy_id
+    assert legacy_job.contract == CONTRACT
     assert custom_job.contract == custom

@@ -9,6 +9,8 @@ import httpx
 import psycopg
 import pytest
 
+from ingestor import config
+from ingestor.chains import Chain, Feed
 from ingestor.cli import main
 from ingestor.config import load_settings
 from ingestor.embeddings import filtered, worker
@@ -24,6 +26,7 @@ from ingestor.repository.admission import admit_run
 from ingestor.repository.embeddings import claim_due, finish_claim, lock_vector_document, reconcile
 from ingestor.repository.migrate import apply_migrations, load_migrations
 from ingestor.repository.recovery import get_run_status
+from ingestor.runs import admission
 from ingestor.runs.worker import run_worker
 
 from .conftest import ROOT
@@ -46,10 +49,19 @@ class Capture:
 class FixtureProvider:
     source_chain_id = "7290000000000"
 
-    def __init__(self, chain, *, action=None, listing_error=False, close_error=False):
+    def __init__(
+        self,
+        chain,
+        *,
+        action=None,
+        listing_error=False,
+        close_error=False,
+        title="Private fixture product",
+    ):
         self.chain, self.action = chain, action
         self.listing_error, self.close_error = listing_error, close_error
         self.downloaded, self.closed = [], False
+        self.title = title
 
     def list_branches(self):
         if self.listing_error:
@@ -77,7 +89,7 @@ class FixtureProvider:
             (
                 f"<Root><ChainId>{self.source_chain_id}</ChainId><SubChainId>001</SubChainId>"
                 f"<StoreId>{ref.identity.store_id}</StoreId><Items><Item><ItemCode>007</ItemCode>"
-                "<ItemName>Private fixture product</ItemName>"
+                f"<ItemName>{self.title}</ItemName>"
                 f"<ItemPrice>{10 + int(ref.identity.store_id)}</ItemPrice>"
                 "<Quantity>60</Quantity><UnitQty>ml</UnitQty><bIsWeighted>0</bIsWeighted>"
                 "</Item></Items></Root>"
@@ -151,6 +163,149 @@ def test_worker_reads_only_authorized_chains_and_runs_full_pipeline(harness):
     finished = next(record for record in capture.records if record["event"] == "run.finished")
     assert finished["fields"]["failed_chain_count"] == 0
     assert finished["fields"]["failed_chains"] == []
+
+
+def test_repeat_refresh_keeps_same_barcode_separate_by_market(harness, monkeypatch):
+    db, _, _ = harness
+    es_chain = Chain("victory-es", "Victory Spain", "ES")
+    chains = (*config.CHAINS, es_chain)
+    monkeypatch.setattr(config, "CHAINS", chains)
+    monkeypatch.setattr(admission, "CHAINS", chains)
+    monkeypatch.setattr(config, "FEEDS", (*config.FEEDS, Feed("es-price", es_chain.id, "ES")))
+    settings = load_settings({"ENABLED_CHAINS": "victory,victory-es"})
+    db.execute(
+        "INSERT INTO public.chains(id,display_name,country_code) VALUES (%s,%s,%s)",
+        (es_chain.id, es_chain.display_name, es_chain.country_code),
+    )
+
+    def refresh():
+        run = admit_run(db, settings.enabled_chains)
+        code, _ = execute(
+            harness, run.id, lambda chain, *_: FixtureProvider(chain), settings=settings
+        )
+        assert code == 0
+        return db.execute(
+            "SELECT chain_id, country_code, item_code, item_price, sample_count, document_id "
+            "FROM public.products JOIN public.product_embedding_revisions "
+            "USING (chain_id,item_code) "
+            "WHERE is_current ORDER BY chain_id"
+        ).fetchall()
+
+    first = refresh()
+    assert [row[:-1] for row in first] == [
+        ("victory", "IL", "007", "11.0000", 3),
+        ("victory-es", "ES", "007", "11.0000", 3),
+    ]
+    assert first[0][-1] != first[1][-1]
+    services = EmbeddingServices(db)
+    services.drain()
+    assert {doc_id: row["country_code"] for doc_id, row in services.rows.items()} == {
+        first[0][-1]: "IL",
+        first[1][-1]: "ES",
+    }
+    assert db.execute(
+        "SELECT country_code, document_id FROM public.ready_product_embeddings "
+        "ORDER BY country_code"
+    ).fetchall() == [("ES", first[1][-1]), ("IL", first[0][-1])]
+    assert refresh() == first
+    services.drain()
+    assert len(services.batches) == 1
+    assert len(services.writes) == 2
+
+
+def test_retag_resumes_after_refresh_and_audit_detects_wrong_country(harness):
+    from ingestor.embeddings.market import audit_countries, retag_country_page
+
+    db, _, _ = harness
+
+    def refresh(title):
+        run = admit_run(db, ("victory",))
+        provider = FixtureProvider("victory", title=title)
+        assert execute(harness, run.id, lambda *_: provider)[0] == 0
+
+    refresh("First title")
+    services = EmbeddingServices(db)
+    services.drain()
+    first_id = next(iter(services.rows))
+    saved_vectors = {
+        key: value for key, value in services.rows[first_id].items() if key.startswith("vector")
+    }
+    services.rows[first_id].pop("country_code")
+
+    with httpx.Client(transport=httpx.MockTransport(services)) as http:
+        store = ZillizVectorStore(http, "https://zilliz.test", "stub", "products")
+        store.validate_schema()
+        page = retag_country_page(db, store, after=0, limit=1)
+        assert page.next_after == first_id and not page.complete
+        assert services.rows[first_id] == {
+            "primary_key": first_id,
+            "country_code": "IL",
+            **saved_vectors,
+        }
+        assert len(services.batches) == 1
+
+        refresh("Changed title")
+        services.drain()
+        assert not audit_countries(db, store, page_size=1).passed
+        services.cleanup(first_id)
+        (current_id,) = services.rows
+        assert current_id > first_id
+        services.rows[current_id].pop("country_code")
+
+        page = retag_country_page(db, store, after=page.next_after, limit=1)
+        assert page.next_after == current_id
+        assert retag_country_page(db, store, after=current_id, limit=1).complete
+        assert services.rows[current_id]["country_code"] == "IL"
+        assert len(services.batches) == 2
+        assert audit_countries(db, store, page_size=1).passed
+
+        services.rows[current_id]["country_code"] = "ES"
+        audit = audit_countries(db, store, page_size=1)
+        assert not audit.passed
+        assert audit.markets["IL"]["wrong_country_count"] == 1
+
+        services.failure = "zilliz"
+        with pytest.raises(RemoteError, match="ZILLIZ_UNAVAILABLE"):
+            retag_country_page(db, store, after=first_id, limit=1)
+        services.failure = None
+        writes = len(services.writes)
+        assert not retag_country_page(db, store, after=first_id, limit=1).updated_count
+        assert len(services.writes) == writes
+        assert db.execute(
+            "SELECT vector_write_unresolved FROM public.product_embedding_revisions "
+            "WHERE document_id=%s",
+            (current_id,),
+        ).fetchone() == (True,)
+        assert audit_countries(db, store, page_size=1).passed
+
+        del services.rows[current_id]
+        audit = audit_countries(db, store, page_size=1)
+        assert not audit.passed
+        assert audit.markets["IL"]["missing_count"] == 1
+
+
+def test_worker_rejects_conflicting_market_without_replacing_catalog(harness, monkeypatch):
+    db, _, _ = harness
+    run = admit_run(db, ("victory",))
+    assert execute(harness, run.id, lambda chain, *_: FixtureProvider(chain))[0] == 0
+    previous = db.execute("SELECT * FROM public.products").fetchall()
+
+    monkeypatch.setattr(
+        config,
+        "CHAINS",
+        tuple(replace(c, country_code="ES") if c.id == "victory" else c for c in config.CHAINS),
+    )
+    monkeypatch.setattr(
+        config,
+        "FEEDS",
+        tuple(replace(f, country_code="ES") if f.id == "victory" else f for f in config.FEEDS),
+    )
+    run = admit_run(db, ("victory",))
+    code, _ = execute(
+        harness, run.id, lambda chain, *_: FixtureProvider(chain), settings=load_settings({})
+    )
+    assert code == 1
+    assert db.execute("SELECT * FROM public.products").fetchall() == previous
 
 
 def test_cli_refresh_without_id_admits_and_publishes_using_worker_role(harness):
@@ -445,6 +600,11 @@ class EmbeddingServices:
                 "autoId": False,
                 "fields": [
                     {"name": "primary_key", "type": "Int64", "autoId": False, "primaryKey": True},
+                    {
+                        "name": "country_code",
+                        "type": "VarChar",
+                        "params": [{"key": "max_length", "value": "2"}],
+                    },
                     *[
                         {
                             "name": name,
@@ -469,7 +629,21 @@ class EmbeddingServices:
             data = {"deleteCount": int(removed is not None)}
         elif path.endswith("/entities/get"):
             assert body["consistencyLevel"] == "Strong"
-            data = [{"primary_key": key} for key in body["id"] if key in self.rows]
+            data = [
+                {field: self.rows[key].get(field) for field in body["outputFields"]}
+                for key in body["id"]
+                if key in self.rows
+            ]
+        elif path.endswith("/entities/query"):
+            country = body["filter"].partition('"')[2].rstrip('"')
+            data = [
+                {
+                    "count(*)": sum(
+                        not country or row.get("country_code") == country
+                        for row in self.rows.values()
+                    )
+                }
+            ]
         else:
             assert path.endswith("/entities/upsert")
             (row,) = body["data"]
@@ -477,7 +651,10 @@ class EmbeddingServices:
             if self.before_write is not None:
                 self.before_write()
             self.writes.append(document)
-            self.rows[document] = row
+            if body.get("partialUpdate"):
+                self.rows[document].update(row)
+            else:
+                self.rows[document] = row
             if self.failure == "zilliz":
                 raise httpx.ReadTimeout("fixture: write committed before response")
             data = {"upsertCount": 1, "upsertIds": [str(document)]}
@@ -514,8 +691,8 @@ def test_filtered_backfill_only_sends_matching_names_and_resumes(harness, monkey
     ):
         db.execute(
             "INSERT INTO public.products (chain_id,item_code,item_name,"
-            "manufacture_item_description,name_tokens,sample_count,run_id) "
-            "VALUES ('victory',%s,%s,%s,%s,1,%s)",
+            "manufacture_item_description,name_tokens,sample_count,run_id,country_code) "
+            "VALUES ('victory',%s,%s,%s,%s,1,%s,'IL')",
             (item_code, title, description, list(tokenize(title)), run.id),
         )
     with db.transaction():
@@ -795,8 +972,9 @@ def test_backfill_waits_for_concurrent_publication_and_reads_the_new_catalog(har
     with db.transaction():
         db.execute("UPDATE public.products SET item_name='Old description' WHERE item_code='007'")
         db.execute(
-            "INSERT INTO public.products(chain_id,item_code,item_name,sample_count,run_id) "
-            "VALUES ('victory','000','Removed',1,%s)",
+            "INSERT INTO public.products "
+            "(chain_id,item_code,item_name,sample_count,run_id,country_code) "
+            "VALUES ('victory','000','Removed',1,%s,'IL')",
             (initial.id,),
         )
         reconcile(db, "victory", {"007": "Old description", "000": "Removed"})
@@ -874,8 +1052,8 @@ def test_backfill_dispatch_resumes_and_restarts_when_scope_or_contract_changes(h
     ]:
         db.execute(
             "INSERT INTO public.products "
-            "(chain_id,item_code,item_name,name_tokens,sample_count,run_id) "
-            "VALUES ('victory',%s,%s,%s,1,%s)",
+            "(chain_id,item_code,item_name,name_tokens,sample_count,run_id,country_code) "
+            "VALUES ('victory',%s,%s,%s,1,%s,'IL')",
             (code, title, list(tokenize(title)), run.id),
         )
 
@@ -1007,8 +1185,9 @@ def test_cycle_after_refresh_and_scoped_backfill_preserves_ready_mapping(harness
     first = admit_run(db, ("victory",))
     assert execute(harness, first.id, lambda chain, *_: FixtureProvider(chain))[0] == 0
     db.execute(
-        "INSERT INTO public.products(chain_id,item_code,item_name,sample_count,run_id) "
-        "VALUES ('victory','000','Removed',1,%s)",
+        "INSERT INTO public.products "
+        "(chain_id,item_code,item_name,sample_count,run_id,country_code) "
+        "VALUES ('victory','000','Removed',1,%s,'IL')",
         (first.id,),
     )
     with db.transaction():

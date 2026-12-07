@@ -129,7 +129,7 @@ def drain(
             if unresolved is None:
                 result.stale += 1
                 return
-            vector_store.upsert(job.document_id, vectors)
+            vector_store.upsert(job.document_id, vectors, country_code=job.country_code)
             # A successful retry cannot settle an earlier unknown write.
             if not unresolved:
                 confirm_vector_write(connection, job.document_id)
