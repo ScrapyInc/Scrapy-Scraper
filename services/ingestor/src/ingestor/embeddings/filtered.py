@@ -1,6 +1,8 @@
-"""Enroll and drain only products selected by catalog name tokens."""
+"""Enroll and embed catalog pages, with an optional name filter."""
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from math import inf
+from time import monotonic
 
 import httpx
 import psycopg
@@ -14,10 +16,12 @@ from .vector_store import ZillizVectorStore
 from .worker import drain
 
 _PAGE_SIZE = 250
+CONTINUE_BACKFILL = 75
+_TEMPORARY_PROVIDER_FAILURES = {"NVIDIA_UNAVAILABLE", "ZILLIZ_UNAVAILABLE"}
 
 
 def _matching_pages(
-    connection: psycopg.Connection, name_terms: Sequence[str], contract: EmbeddingContract
+    connection: psycopg.Connection, name_terms: Sequence[str] | None, contract: EmbeddingContract
 ) -> Iterator[tuple[int, ...]]:
     chains = connection.execute("SELECT id FROM public.chains ORDER BY id").fetchall()
     for (chain,) in chains:
@@ -28,8 +32,7 @@ def _matching_pages(
             )
             if after is None:
                 break
-            if documents:
-                yield documents
+            yield documents
 
 
 def run_filtered_backfill(
@@ -38,22 +41,24 @@ def run_filtered_backfill(
     batch_size: int,
     logger: Logger,
     *,
-    name_terms: Sequence[str],
+    name_terms: Sequence[str] | None,
     dry_run: bool,
     contract: EmbeddingContract = CONTRACT,
+    time_budget: int | None = None,
 ) -> int:
+    deadline = inf if time_budget is None else monotonic() + time_budget
     try:
         with connect() as connection:
             if dry_run:
                 with connection.transaction():
                     connection.execute("SET TRANSACTION READ ONLY")
                     counts = matching_queue_counts(connection, name_terms)
-                logger.info("embeddings.filtered_preview", "Matching product names", **counts)
+                logger.info("embeddings.filtered_preview", "Products in backfill scope", **counts)
                 return 0
 
             settings = load_embedding_service_settings(env)
             before = matching_queue_counts(connection, name_terms)
-            logger.info("embeddings.filtered_started", "Filtered backfill started", **before)
+            logger.info("embeddings.filtered_started", "Embedding backfill started", **before)
             stopped_for = None
             saved = 0
             with (
@@ -65,13 +70,18 @@ def run_filtered_backfill(
                     zilliz, settings.zilliz_uri, settings.zilliz_token, settings.zilliz_collection
                 )
                 for documents in _matching_pages(connection, name_terms, contract):
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        break
+                    if not documents:
+                        continue
                     result = drain(
                         connection,
                         embedder,
                         store,
                         batch_size=batch_size,
                         limit=len(documents),
-                        time_budget=600,
+                        time_budget=remaining,
                         document_ids=documents,
                     )
                     saved += result.ready
@@ -103,13 +113,18 @@ def run_filtered_backfill(
         return 1
 
     complete = not stopped_for and after["ready_count"] == after["matched_count"]
+    can_resume = stopped_for in _TEMPORARY_PROVIDER_FAILURES or (
+        not stopped_for and monotonic() >= deadline
+    )
+    will_continue = time_budget is not None and not complete and saved > 0 and can_resume
     log = logger.info if complete else logger.warn
     log(
         "embeddings.filtered_finished",
-        "Filtered backfill finished",
+        "Embedding backfill paused for continuation" if will_continue else "Backfill pass finished",
         complete=complete,
+        will_continue=will_continue,
         saved_count=saved,
         error_code=stopped_for,
         **after,
     )
-    return int(not complete)
+    return CONTINUE_BACKFILL if will_continue else int(not complete)

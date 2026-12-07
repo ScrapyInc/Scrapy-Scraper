@@ -743,6 +743,35 @@ def test_filtered_backfill_only_sends_matching_names_and_resumes(harness, monkey
         "SELECT chain_id, item_code, complete FROM public.product_embedding_backfill"
     ).fetchone() == (None, None, False)
 
+    full_catalog = ["embeddings-backfill-all"]
+    clock = 0
+    original_drain = filtered.drain
+
+    def drain_until_deadline(*args, **kwargs):
+        nonlocal clock
+        result = original_drain(*args, **kwargs)
+        clock = 60
+        return result
+
+    monkeypatch.setattr(filtered, "monotonic", lambda: clock)
+    monkeypatch.setattr(filtered, "drain", drain_until_deadline)
+    assert (
+        main(
+            full_catalog + ["--time-budget-seconds", "60"],
+            env=env,
+            connection_factory=connect,
+            transport=capture,
+        )
+        == filtered.CONTINUE_BACKFILL
+    )
+    assert services.batches[3:] == [["סוכריות\nסוכר"]]
+    assert capture.records[-1]["fields"]["will_continue"]
+
+    monkeypatch.setattr(filtered, "drain", original_drain)
+    assert main(full_catalog, env=env, connection_factory=connect, transport=capture) == 0
+    assert services.batches[3:] == [["סוכריות\nסוכר"], ["ביסקוויט\nקמח"], ["שמן"]]
+    assert capture.records[-1]["fields"]["ready_count"] == 6
+
 
 @pytest.mark.parametrize("failure", [None, "nvidia", "zilliz"])
 def test_embeddings_after_publication_and_resume_follow_same_document_ids(harness, failure):

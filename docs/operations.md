@@ -156,6 +156,20 @@ the embedding tables and sequence. Run a fresh backfill with the embedding-aware
 writer before resuming use of ready mappings. Use migration rollback only after
 coordinating database and collection state under the same retention rules.
 
+### Hosted full-catalog backfill
+
+Dispatch **Supermarket refresh** with mode `embeddings-backfill-all` to enroll
+and embed the current catalog. The backfill uses the configured embedding
+contract and reuses unchanged ready revisions. It skips catalog scraping.
+
+GitHub-hosted jobs have a six-hour limit. A progressing backfill yields after
+5 hours 45 minutes and dispatches another run on the same ref. It also
+continues after a temporary provider outage if the run saved new embeddings.
+The next run rescans the catalog and skips ready work. The final embedding
+summary reports `complete=true` when all products in scope are ready. For
+other failures, review the summary and dispatch the same mode after resolving
+the error.
+
 ### Local backfill by product name
 
 From the repository root in PowerShell, preview the current matches with the

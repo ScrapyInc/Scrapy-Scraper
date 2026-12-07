@@ -28,10 +28,11 @@ from .runs.schedule import run_scheduled
 from .runs.worker import ConnectionFactory, ProviderFactory
 
 _COUNTRY_COMMANDS = ("embeddings-retag-country", "embeddings-audit-country")
+_DIRECT_BACKFILL_COMMANDS = ("embeddings-backfill-by-name", "embeddings-backfill-all")
 _EMBEDDING_COMMANDS = (
     "embeddings-drain",
     "embeddings-backfill",
-    "embeddings-backfill-by-name",
+    *_DIRECT_BACKFILL_COMMANDS,
     *_COUNTRY_COMMANDS,
 )
 
@@ -132,7 +133,16 @@ def _parser() -> argparse.ArgumentParser:
     filtered.add_argument(
         "--name-terms", required=True, type=_name_terms, help="Comma-separated whole name tokens"
     )
-    filtered.add_argument("--dry-run", action="store_true", help="Count matches without writing")
+    catalog = commands.add_parser(
+        "embeddings-backfill-all", help="Enroll and embed the entire catalog"
+    )
+    for backfill_command in (filtered, catalog):
+        backfill_command.add_argument(
+            "--dry-run", action="store_true", help="Count products in scope without writing"
+        )
+        backfill_command.add_argument(
+            "--time-budget-seconds", type=_drain_seconds, help="Pause before the runner limit"
+        )
     retag = commands.add_parser(
         "embeddings-retag-country", help="Resume in-place country tagging for ready vectors"
     )
@@ -226,15 +236,16 @@ def main(
                     restart=args.restart,
                     embedding=settings.embedding,
                 )
-            if args.command == "embeddings-backfill-by-name":
+            if args.command in _DIRECT_BACKFILL_COMMANDS:
                 return run_filtered_backfill(
                     connect,
                     process,
                     settings.embedding_batch_size,
                     logger,
-                    name_terms=args.name_terms,
+                    name_terms=getattr(args, "name_terms", None),
                     dry_run=args.dry_run,
                     contract=settings.embedding.contract,
+                    time_budget=args.time_budget_seconds,
                 )
             return run_embedding_drain(
                 connect,

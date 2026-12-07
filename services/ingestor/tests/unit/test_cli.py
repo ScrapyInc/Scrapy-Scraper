@@ -170,6 +170,32 @@ def test_after_refresh_drain_is_opt_in(monkeypatch):
     assert callable(callbacks[1])
 
 
+def test_full_catalog_embedding_ignores_configured_name_filter(monkeypatch):
+    from ingestor import cli
+
+    calls = []
+
+    def backfill(connect, env, batch_size, logger, **options):
+        calls.append(options)
+        return 75
+
+    monkeypatch.setattr(cli, "run_filtered_backfill", backfill)
+    env = {
+        "DATABASE_URL": "postgresql://user@db.test/test",
+        "EMBEDDING_BACKFILL_NAME_TERMS": "milk",
+    }
+    assert (
+        cli.main(
+            ["embeddings-backfill-all", "--time-budget-seconds", "20700"],
+            env=env,
+            connection_factory=object(),
+        )
+        == 75
+    )
+    assert calls[0]["name_terms"] is None
+    assert calls[0]["time_budget"] == 20700
+
+
 def test_backfill_dispatches_without_remote_credentials(monkeypatch):
     from ingestor import cli
 

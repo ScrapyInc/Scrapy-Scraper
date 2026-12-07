@@ -407,10 +407,10 @@ def enroll_matching_page(
     after: str | None,
     limit: int,
     *,
-    name_terms: Sequence[str],
+    name_terms: Sequence[str] | None,
     contract: EmbeddingContract = CONTRACT,
 ) -> tuple[str | None, tuple[int, ...]]:
-    """Enroll one page under the publication lock and return only its exact revision IDs."""
+    """Enroll a page under the publication lock and return its pending revision IDs."""
     _require_idle(connection)
     with connection.transaction():
         _timeouts(connection)
@@ -424,7 +424,7 @@ def enroll_matching_page(
         rows = connection.execute(
             """
             SELECT document_id FROM public.product_embedding_revisions
-            WHERE chain_id = %s AND is_current AND item_code = ANY(%s)
+            WHERE chain_id = %s AND is_current AND status = 'pending' AND item_code = ANY(%s)
             """,
             (chain, [code for code, passage in passages.items() if passage is not None]),
         ).fetchall()
@@ -432,7 +432,7 @@ def enroll_matching_page(
 
 
 def matching_queue_counts(
-    connection: psycopg.Connection, name_terms: Sequence[str]
+    connection: psycopg.Connection, name_terms: Sequence[str] | None
 ) -> dict[str, int]:
     matched, ready, pending, failed = connection.execute(
         """
@@ -443,9 +443,9 @@ def matching_queue_counts(
         LEFT JOIN public.product_embedding_revisions AS revision
             ON revision.chain_id = product.chain_id AND revision.item_code = product.item_code
             AND revision.is_current
-        WHERE product.name_tokens && %s::text[]
+        WHERE %(terms)s::text[] IS NULL OR product.name_tokens && %(terms)s::text[]
         """,
-        (list(name_terms),),
+        {"terms": None if name_terms is None else list(name_terms)},
     ).fetchone()
     return {
         "matched_count": matched,
