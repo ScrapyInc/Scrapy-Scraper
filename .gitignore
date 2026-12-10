@@ -228,5 +228,9 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+.agents
 Temp/*
 tasks/*
+docs/*
+SPEC-*
+CAPABILITY-*
