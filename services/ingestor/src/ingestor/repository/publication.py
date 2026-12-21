@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 
 from ..chains import FEEDS, Feed
 from ..collection import ChainCollection
+from ..embeddings.text import CONTRACT, EmbeddingContract
 from ..logging.types import Logger
 from ..normalization import tokenize
 from ..runs.ownership import OwnershipError, RunOwnership
@@ -193,12 +194,15 @@ def publish_collection(
     logger: Logger | None = None,
     failure_code: str | None = None,
     lease_seconds: int = 300,
+    contract: EmbeddingContract = CONTRACT,
 ) -> bool:
     """Stage one chain in memory, then atomically replace or preserve its catalog.
 
     Returns false for a valid but unpublishable result and marks that chain failed.
     All exceptions roll back products, metadata, outcome and lease changes. The
     run remains RUNNING until the separate run-finalization/recovery layer acts.
+    Embeddings are reconciled under the given contract, the active embedding
+    contract supplied by the caller.
     """
     result = collection.aggregation
     started = monotonic()
@@ -251,6 +255,7 @@ def publish_collection(
                     connection,
                     result.chain_id,
                     {product.item_code: product.fields for product in result.products},
+                    contract=contract,
                 )
             finished_at = connection.execute("SELECT clock_timestamp()").fetchone()[0]
             if result.can_publish:

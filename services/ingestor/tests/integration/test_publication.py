@@ -412,7 +412,7 @@ def test_publication_reuses_unchanged_embeddings_and_retires_other_revisions(
     ).fetchone() == ("19.90",)
 
 
-def test_publication_keeps_contract_assigned_by_scoped_backfill(publication_db):
+def test_publication_applies_the_active_contract_to_every_product(publication_db):
     from ingestor.embeddings.text import CONTRACT
     from ingestor.repository.embeddings import enroll_matching_page
 
@@ -430,9 +430,24 @@ def test_publication_keeps_contract_assigned_by_scoped_backfill(publication_db):
     )
     db.execute("UPDATE public.product_embedding_revisions SET status='ready' WHERE is_current")
     assert publish_collection(db, owner_for(db), initial)
+    # The stored per-row contract never pins a product to a stale contract:
+    # republishing under the active contract re-enrolls milk under that contract.
+    current = dict(
+        db.execute(
+            "SELECT item_code, document_id FROM public.product_embedding_revisions WHERE is_current"
+        ).fetchall()
+    )
+    assert current["milk"] != milk_id
+    assert current["bread"] is not None
     assert db.execute(
-        "SELECT document_id FROM public.ready_product_embeddings WHERE item_code='milk'"
-    ).fetchone() == (milk_id,)
+        "SELECT item_code, status, contract FROM public.product_embedding_revisions "
+        "WHERE is_current ORDER BY item_code"
+    ).fetchall() == [("bread", "ready", None), ("milk", "pending", None)]
+    # The pre-enrollment revision and the retired custom-contract revision.
+    assert db.execute(
+        "SELECT count(*) FROM public.product_embedding_revisions "
+        "WHERE item_code='milk' AND NOT is_current"
+    ).fetchone() == (2,)
 
     edited_milk = replace(milk, fields=milk.fields | {"item_name": "Fresh milk"})
     refreshed = replace(
@@ -440,6 +455,62 @@ def test_publication_keeps_contract_assigned_by_scoped_backfill(publication_db):
     )
     assert publish_collection(db, owner_for(db), refreshed)
     assert db.execute(
-        "SELECT item_code, status, contract->>'model' FROM public.product_embedding_revisions "
+        "SELECT item_code, status, contract FROM public.product_embedding_revisions "
         "WHERE is_current ORDER BY item_code"
-    ).fetchall() == [("bread", "ready", None), ("milk", "pending", custom.model)]
+    ).fetchall() == [("bread", "ready", None), ("milk", "pending", None)]
+
+
+def test_republishing_under_one_contract_keeps_unchanged_revisions(publication_db):
+    db = publication_db
+    owner = owner_for(db)
+    assert publish_collection(db, owner, collection("same", "stable"))
+    db.execute("UPDATE public.product_embedding_revisions SET status='ready', attempts=2")
+    before = db.execute(
+        "SELECT item_code, document_id, fingerprint, status, attempts "
+        "FROM public.product_embedding_revisions ORDER BY document_id"
+    ).fetchall()
+    assert before
+    assert publish_collection(db, owner_for(db), collection("same", "stable"))
+    after = db.execute(
+        "SELECT item_code, document_id, fingerprint, status, attempts "
+        "FROM public.product_embedding_revisions ORDER BY document_id"
+    ).fetchall()
+    assert after == before
+
+
+def test_republishing_with_changed_dimensions_replaces_revisions(publication_db):
+    from ingestor.embeddings.text import CONTRACT
+
+    db = publication_db
+    assert publish_collection(db, owner_for(db), collection("changed-a", "changed-b"))
+    db.execute("UPDATE public.product_embedding_revisions SET status='ready', attempts=2")
+    before = {
+        code: document_id
+        for code, document_id in db.execute(
+            "SELECT item_code, document_id FROM public.product_embedding_revisions WHERE is_current"
+        ).fetchall()
+    }
+    enlarged = replace(CONTRACT, dimensions=1024)
+    assert publish_collection(
+        db, owner_for(db), collection("changed-a", "changed-b"), contract=enlarged
+    )
+    current = db.execute(
+        "SELECT item_code, document_id, status, attempts, contract "
+        "FROM public.product_embedding_revisions WHERE is_current ORDER BY item_code"
+    ).fetchall()
+    assert [row[0] for row in current] == ["changed-a", "changed-b"]
+    assert all(row[1] != before[row[0]] for row in current)
+    assert all((row[2], row[3]) == ("pending", 0) for row in current)
+    assert all(row[4]["dimensions"] == 1024 for row in current)
+    assert db.execute(
+        "SELECT count(*) FROM public.product_embedding_revisions WHERE NOT is_current"
+    ).fetchone() == (2,)
+    # Republishing under the resized contract keeps the same revisions.
+    assert publish_collection(
+        db, owner_for(db), collection("changed-a", "changed-b"), contract=enlarged
+    )
+    republished = db.execute(
+        "SELECT document_id FROM public.product_embedding_revisions "
+        "WHERE is_current ORDER BY document_id"
+    ).fetchall()
+    assert [row[0] for row in republished] == [row[1] for row in current]

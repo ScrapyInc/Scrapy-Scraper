@@ -69,23 +69,20 @@ def reconcile(
 
 
 def reconcile_publication(
-    connection: psycopg.Connection, chain_id: str, products: Mapping[str, Mapping[str, str]]
+    connection: psycopg.Connection,
+    chain_id: str,
+    products: Mapping[str, Mapping[str, str]],
+    *,
+    contract: EmbeddingContract = CONTRACT,
 ) -> None:
-    """Keep each current product's contract and enroll unassigned products with the default."""
-    assigned = {
-        code: contract_from_record(record)
-        for code, record in connection.execute(
-            "SELECT item_code, contract FROM public.product_embedding_revisions "
-            "WHERE chain_id=%s AND is_current AND contract IS NOT NULL",
-            (chain_id,),
-        )
-    }
-    passages: dict[EmbeddingContract, dict[str, str | None]] = defaultdict(dict)
-    for code, fields in products.items():
-        contract = assigned.get(code, CONTRACT)
-        passages[contract][code] = embedding_text(fields, contract)
-    for contract, group in passages.items():
-        reconcile(connection, chain_id, group, contract=contract)
+    """Enroll every current product under the active contract.
+
+    Revisions enrolled under a previous contract are replaced when the active
+    contract changes (for example a new model or embedding dimensions); a
+    per-row contract stored earlier never pins a product to a stale contract.
+    """
+    passages = {code: embedding_text(fields, contract) for code, fields in products.items()}
+    reconcile(connection, chain_id, passages, contract=contract)
 
 
 def lock_catalog(connection: psycopg.Connection, chain_id: str) -> None:
