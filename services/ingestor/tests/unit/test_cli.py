@@ -189,3 +189,81 @@ def test_backfill_dispatches_without_remote_credentials(monkeypatch):
         == 0
     )
     assert calls == [(2, 10, True, ())]
+
+
+class _CursorConnection:
+    def __init__(self, cursor=("victory", "001")):
+        self.cursor = cursor
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, query, params=None):
+        assert "product_embedding_backfill" in query
+        return self
+
+    def fetchone(self):
+        return self.cursor
+
+
+def _run_unbounded_backfill(monkeypatch, page_factory, *, restart=False):
+    import io
+
+    from ingestor.config import load_embedding_settings
+    from ingestor.embeddings import backfill
+    from ingestor.logging import create_logger
+
+    calls = []
+
+    def page(connection, page_size, *, restart, name_terms, contract):
+        calls.append((page_size, restart, name_terms, contract))
+        if len(calls) > 3:
+            raise RuntimeError("cursor loop did not terminate")
+        return page_factory(connection)
+
+    monkeypatch.setattr(backfill, "backfill_page", page)
+    monkeypatch.setattr(
+        backfill,
+        "queue_counts",
+        lambda connection: {"pending": 0, "ready": 0, "failed": 0, "superseded": 0},
+    )
+    code = backfill.run_embedding_backfill(
+        _CursorConnection,
+        create_logger(transport=ConsoleTransport(io.StringIO())),
+        pages=None,
+        page_size=1,
+        restart=restart,
+        embedding=load_embedding_settings({}),
+    )
+    return code, calls
+
+
+def test_backfill_all_stops_when_saved_cursor_does_not_advance(monkeypatch):
+    from ingestor.repository.embeddings import BackfillPage
+
+    code, calls = _run_unbounded_backfill(monkeypatch, lambda connection: BackfillPage(1, 1, 1))
+    assert code == 0
+    assert len(calls) == 1
+
+
+def test_backfill_all_stops_on_zero_row_page(monkeypatch):
+    from ingestor.repository.embeddings import BackfillPage
+
+    code, calls = _run_unbounded_backfill(
+        monkeypatch, lambda connection: BackfillPage(0, 0, 0, complete=False)
+    )
+    assert code == 0
+    assert len(calls) == 1
+
+
+def test_backfill_all_stops_when_repository_reports_complete(monkeypatch):
+    from ingestor.repository.embeddings import BackfillPage
+
+    code, calls = _run_unbounded_backfill(
+        monkeypatch, lambda connection: BackfillPage(complete=True)
+    )
+    assert code == 0
+    assert len(calls) == 1
