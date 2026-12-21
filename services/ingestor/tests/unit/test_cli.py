@@ -191,6 +191,36 @@ def test_backfill_dispatches_without_remote_credentials(monkeypatch):
     assert calls == [(2, 10, True, ())]
 
 
+def test_backfill_defaults_to_four_pages_and_all_maps_to_unbounded(monkeypatch):
+    from ingestor import cli
+
+    calls = []
+
+    def backfill(connect, logger, *, pages, page_size, restart, embedding):
+        calls.append((pages, page_size, restart))
+        return 0
+
+    monkeypatch.setattr(cli, "run_embedding_backfill", backfill)
+    env = {"DATABASE_URL": "postgresql://user@db.test/test"}
+    assert cli.main(["embeddings-backfill"], env=env, connection_factory=object()) == 0
+    assert (
+        cli.main(
+            ["embeddings-backfill", "--all", "--page-size", "10", "--restart"],
+            env=env,
+            connection_factory=object(),
+        )
+        == 0
+    )
+    assert calls == [(4, 250, False), (None, 10, True)]
+
+
+def test_backfill_all_and_pages_are_mutually_exclusive(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["embeddings-backfill", "--all", "--pages", "2"], env={})
+    assert exit_info.value.code == 2
+    assert "2" not in capsys.readouterr().err
+
+
 class _CursorConnection:
     def __init__(self, cursor=("victory", "001")):
         self.cursor = cursor

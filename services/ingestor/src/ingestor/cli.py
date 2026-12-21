@@ -138,7 +138,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     backfill = commands.add_parser("embeddings-backfill", help="Queue pages of existing products")
     backfill.add_argument("--page-size", type=_embedding_limit, default=250)
-    backfill.add_argument("--pages", type=_embedding_limit, default=4)
+    backfill_pages = backfill.add_mutually_exclusive_group()
+    backfill_pages.add_argument("--pages", type=_embedding_limit, default=4)
+    backfill_pages.add_argument(
+        "--all",
+        action="store_true",
+        help="Continue until the catalog cursor is complete",
+    )
     backfill.add_argument("--restart", action="store_true", help="Begin a new pass from the start")
     filtered = commands.add_parser(
         "embeddings-backfill-by-name", help="Enroll and embed products matching name tokens"
@@ -235,7 +241,7 @@ def main(
                 return run_embedding_backfill(
                     connect,
                     logger,
-                    pages=args.pages,
+                    pages=None if args.all else args.pages,
                     page_size=args.page_size,
                     restart=args.restart,
                     embedding=settings.embedding,
