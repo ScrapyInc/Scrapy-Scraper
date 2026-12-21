@@ -10,14 +10,6 @@ from uuid import UUID
 from .chains import CHAINS
 from .config import ConfigurationError, load_settings, parse_embedding_name_terms
 from .embeddings.backfill import run_embedding_backfill
-from .embeddings.filtered import run_filtered_backfill
-from .embeddings.market import run_country_operation
-from .embeddings.worker import (
-    DEFAULT_DRAIN_LIMIT,
-    DEFAULT_DRAIN_SECONDS,
-    MAX_DRAIN_SECONDS,
-    run_embedding_drain,
-)
 from .environment import EnvironmentFileError, load_environment
 from .logging import create_logger
 from .logging.types import Transport
@@ -34,6 +26,28 @@ _EMBEDDING_COMMANDS = (
     "embeddings-backfill-by-name",
     *_COUNTRY_COMMANDS,
 )
+# Parsing must not import the embedding HTTP stack before a command needs it.
+_DEFAULT_DRAIN_LIMIT = 128
+_DEFAULT_DRAIN_SECONDS = 60
+_MAX_DRAIN_SECONDS = 10_200
+
+
+def run_embedding_drain(*args, **kwargs):
+    from .embeddings.worker import run_embedding_drain as command
+
+    return command(*args, **kwargs)
+
+
+def run_filtered_backfill(*args, **kwargs):
+    from .embeddings.filtered import run_filtered_backfill as command
+
+    return command(*args, **kwargs)
+
+
+def run_country_operation(*args, **kwargs):
+    from .embeddings.market import run_country_operation as command
+
+    return command(*args, **kwargs)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -71,11 +85,11 @@ def _document_cursor(value: str) -> int:
 def _drain_seconds(value: str) -> int:
     try:
         seconds = int(value)
-        if 1 <= seconds <= MAX_DRAIN_SECONDS:
+        if 1 <= seconds <= _MAX_DRAIN_SECONDS:
             return seconds
     except ValueError:
         pass
-    raise argparse.ArgumentTypeError(f"Budget must be 1..{MAX_DRAIN_SECONDS} seconds")
+    raise argparse.ArgumentTypeError(f"Budget must be 1..{_MAX_DRAIN_SECONDS} seconds")
 
 
 def _chains(value: str) -> tuple[str, ...]:
@@ -115,12 +129,12 @@ def _parser() -> argparse.ArgumentParser:
         "embeddings-drain", help="Clean retired vectors and resume due embedding work"
     )
     drain_limit = embeddings.add_mutually_exclusive_group()
-    drain_limit.add_argument("--limit", type=_embedding_limit, default=DEFAULT_DRAIN_LIMIT)
+    drain_limit.add_argument("--limit", type=_embedding_limit, default=_DEFAULT_DRAIN_LIMIT)
     drain_limit.add_argument(
         "--all-due", action="store_true", help="Drain until idle or time is up"
     )
     embeddings.add_argument(
-        "--time-budget-seconds", type=_drain_seconds, default=DEFAULT_DRAIN_SECONDS
+        "--time-budget-seconds", type=_drain_seconds, default=_DEFAULT_DRAIN_SECONDS
     )
     backfill = commands.add_parser("embeddings-backfill", help="Queue pages of existing products")
     backfill.add_argument("--page-size", type=_embedding_limit, default=250)
