@@ -1,15 +1,63 @@
+from contextlib import closing
 from pathlib import Path
 
 import psycopg
 import pytest
 from psycopg.errors import InsufficientPrivilege
 
+from ingestor.cli import main
 from ingestor.repository import embeddings
 from ingestor.repository.admission import admit_run
 from ingestor.repository.embeddings import claim_due, enroll_pilot, reconcile
 from ingestor.repository.migrate import apply_migrations, load_migrations, rollback_migration
 
 ROOT = Path(__file__).resolve().parents[4]
+
+
+class _Capture:
+    def __init__(self):
+        self.records = []
+
+    def write(self, record):
+        self.records.append(record)
+
+    def flush(self):
+        pass
+
+
+def _run_backfill(db, *args):
+    capture = _Capture()
+
+    def connect():
+        connection = psycopg.connect(db.info.dsn, autocommit=True)
+        connection.execute("SET ROLE supermarket_ingestor")
+        return closing(connection)
+
+    code = main(
+        ["embeddings-backfill", *args],
+        env={"DATABASE_URL": "postgresql://worker@db.test/catalog"},
+        connection_factory=connect,
+        transport=capture,
+    )
+    return code, capture.records
+
+
+def _backfill_finished(records):
+    return next(
+        record for record in reversed(records) if record["event"] == "embeddings.backfill_finished"
+    )
+
+
+def _seed_products(db, chain_codes):
+    run = admit_run(db, tuple(chain_codes))
+    for chain, codes in chain_codes.items():
+        for code in codes:
+            db.execute(
+                "INSERT INTO public.products "
+                "(chain_id,item_code,item_name,quantity,unit_qty,sample_count,run_id,country_code) "
+                "VALUES (%s,%s,%s,'1','L',1,%s,'IL')",
+                (chain, code, f"Product {code}", run.id),
+            )
 
 
 def test_cleanup_migration_only_allows_worker_to_remove_safe_retired_revisions(migration_db):
@@ -174,11 +222,6 @@ def test_product_revisions_and_migration_preserve_catalog_contract(migration_db)
 
 
 def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_db):
-    import httpx
-
-    from ingestor.embeddings.client import NvidiaEmbedder
-    from ingestor.embeddings.vector_store import ZillizVectorStore
-    from ingestor.embeddings.worker import drain
     from ingestor.repository.embeddings import BackfillPage, backfill_page, queue_counts
 
     db = migration_db
@@ -223,18 +266,7 @@ def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_
         assert queue_counts(resumed) == {"pending": 0, "ready": 2, "failed": 0, "superseded": 0}
         assert backfill_page(resumed, 3, restart=True) == BackfillPage(1, 1, 0)
         assert backfill_page(resumed, 3) == BackfillPage(2, 1, 0)
-
-        def forbid_remote_calls(_):
-            pytest.fail("Unchanged ready products must not make remote calls")
-
-        with httpx.Client(transport=httpx.MockTransport(forbid_remote_calls)) as http:
-            result = drain(
-                resumed,
-                NvidiaEmbedder(http, "stub"),
-                ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
-                batch_size=16,
-            )
-        assert result.claimed == 0
+        assert claim_due(resumed, 16) == ()
     rollback_migration(db, migrations, version="012")
     rollback_migration(db, migrations, version="011")
     rollback_migration(db, migrations, version="010")
@@ -274,3 +306,80 @@ def test_contract_migration_preserves_legacy_revisions_and_blocks_lossy_rollback
     assert legacy_job.document_id == legacy_id
     assert legacy_job.contract == CONTRACT
     assert custom_job.contract == custom
+
+
+def test_backfill_all_resumes_saved_cursor_beyond_default_pages(migration_db):
+    db = migration_db
+    apply_migrations(db, load_migrations(ROOT))
+    _seed_products(db, {"victory": [f"{number:02d}" for number in range(1, 8)]})
+
+    code, records = _run_backfill(db, "--page-size", "1")
+    assert code == 0
+    assert db.execute(
+        "SELECT count(*) FROM public.product_embedding_revisions WHERE is_current"
+    ).fetchone() == (4,)
+    assert db.execute(
+        "SELECT chain_id,item_code,complete FROM public.product_embedding_backfill"
+    ).fetchone() == ("victory", "04", False)
+    first = _backfill_finished(records)["fields"]
+    assert first["scanned_count"] == 4
+    assert first["complete"] is False
+
+    code, records = _run_backfill(db, "--all", "--page-size", "1")
+    assert code == 0
+    assert db.execute(
+        "SELECT count(*) FROM public.product_embedding_revisions WHERE is_current"
+    ).fetchone() == (7,)
+    assert db.execute(
+        "SELECT chain_id,item_code,complete FROM public.product_embedding_backfill"
+    ).fetchone() == (None, None, True)
+    resumed = _backfill_finished(records)["fields"]
+    assert resumed["scanned_count"] == 3
+    assert resumed["complete"] is True
+
+
+def test_backfill_all_completes_empty_scope_without_spinning(migration_db):
+    db = migration_db
+    apply_migrations(db, load_migrations(ROOT))
+
+    code, records = _run_backfill(db, "--all", "--page-size", "1")
+    assert code == 0
+    assert db.execute(
+        "SELECT chain_id,item_code,complete FROM public.product_embedding_backfill"
+    ).fetchone() == (None, None, True)
+    finished = _backfill_finished(records)["fields"]
+    assert finished["scanned_count"] == 0
+    assert finished["complete"] is True
+
+
+def test_backfill_all_skips_already_complete_scope(migration_db):
+    db = migration_db
+    apply_migrations(db, load_migrations(ROOT))
+    _seed_products(db, {"victory": ["01", "02"]})
+    assert _run_backfill(db, "--all", "--page-size", "1")[0] == 0
+    before = db.execute(
+        "SELECT document_id,item_code FROM public.product_embedding_revisions ORDER BY item_code"
+    ).fetchall()
+    assert len(before) == 2
+
+    code, records = _run_backfill(db, "--all", "--page-size", "1")
+    assert code == 0
+    finished = _backfill_finished(records)["fields"]
+    assert finished["scanned_count"] == 0
+    assert finished["complete"] is True
+    assert (
+        db.execute(
+            "SELECT document_id,item_code FROM public.product_embedding_revisions "
+            "ORDER BY item_code"
+        ).fetchall()
+        == before
+    )
+    assert db.execute(
+        "SELECT chain_id,item_code,complete FROM public.product_embedding_backfill"
+    ).fetchone() == (None, None, True)
+
+
+def test_backfill_all_conflicts_with_pages():
+    with pytest.raises(SystemExit) as exit_info:
+        main(["embeddings-backfill", "--all", "--pages", "1"], env={})
+    assert exit_info.value.code == 2
