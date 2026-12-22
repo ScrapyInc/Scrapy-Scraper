@@ -41,6 +41,7 @@ def test_apply_is_idempotent_and_records_forward_and_rollback_checksums(migratio
         "012",
         "013",
         "014",
+        "015",
     )
     assert apply_migrations(migration_db, migrations) == ()
     assert migration_status(migration_db, migrations) == (
@@ -58,11 +59,64 @@ def test_apply_is_idempotent_and_records_forward_and_rollback_checksums(migratio
         "012",
         "013",
         "014",
+        "015",
     )
     record = migration_db.execute(
         "SELECT checksum,rollback_checksum FROM public.schema_migrations WHERE version='001'"
     ).fetchone()
     assert record == (migrations[0].checksum, migrations[0].rollback_checksum)
+
+
+def test_015_resets_embedding_tracking_without_touching_the_catalog(migration_db):
+    from ingestor.repository.admission import admit_run
+    from ingestor.repository.embeddings import backfill_page
+
+    db = migration_db
+    migrations = load_migrations(ROOT)
+    apply_migrations(db, migrations[:14])
+    run = admit_run(db, ("victory",))
+    db.execute(
+        "INSERT INTO public.products "
+        "(chain_id,item_code,item_name,item_price,quantity,unit_qty,sample_count,run_id,"
+        "country_code) VALUES ('victory','01','Milk','10.50','1','L',1,%s,'IL'),"
+        "('victory','02','Bread','7.25','1','L',1,%s,'IL')",
+        (run.id, run.id),
+    )
+    db.execute(
+        "INSERT INTO public.product_embedding_revisions "
+        "(chain_id,item_code,passage,fingerprint,is_current,status) VALUES "
+        "('victory','01','Milk',repeat('0',64),true,'ready'),"
+        "('victory','01','Old milk',repeat('1',64),false,'ready'),"
+        "('victory','02','Bread',repeat('2',64),true,'pending')"
+    )
+    db.execute(
+        "UPDATE public.product_embedding_backfill SET chain_id='victory', item_code='02', "
+        "complete=true, scope_key=repeat('a',64)"
+    )
+    catalog_before = db.execute(
+        "SELECT * FROM public.products ORDER BY chain_id,item_code"
+    ).fetchall()
+
+    assert apply_migrations(db, migrations) == ("015",)
+    assert db.execute("SELECT count(*) FROM public.product_embedding_revisions").fetchone() == (0,)
+    assert db.execute(
+        "SELECT chain_id,item_code,complete,scope_key FROM public.product_embedding_backfill"
+    ).fetchone() == (None, None, False, None)
+    assert (
+        db.execute("SELECT * FROM public.products ORDER BY chain_id,item_code").fetchall()
+        == catalog_before
+    )
+
+    with psycopg.connect(db.info.dsn, autocommit=True) as worker:
+        worker.execute("SET ROLE supermarket_ingestor")
+        page = backfill_page(worker, 64)
+    assert page.registered == 2
+    assert db.execute(
+        "SELECT count(*) FROM public.product_embedding_revisions WHERE is_current"
+    ).fetchone() == (2,)
+
+    assert apply_migrations(db, migrations) == ()
+    assert migration_status(db, migrations)[-1] == "015"
 
 
 def test_changed_applied_sql_is_rejected_before_further_work(migration_db):
@@ -77,6 +131,7 @@ def test_changed_applied_sql_is_rejected_before_further_work(migration_db):
 def test_explicit_rollback_removes_domain_tables_and_can_be_reapplied(migration_db):
     migrations = load_migrations(ROOT)
     apply_migrations(migration_db, migrations)
+    rollback_migration(migration_db, migrations, version="015")
     rollback_migration(migration_db, migrations, version="014")
     rollback_migration(migration_db, migrations, version="013")
     rollback_migration(migration_db, migrations, version="012")
@@ -111,6 +166,7 @@ def test_explicit_rollback_removes_domain_tables_and_can_be_reapplied(migration_
         "012",
         "013",
         "014",
+        "015",
     )
 
 
@@ -119,8 +175,8 @@ def test_failed_sql_rolls_back_ddl_and_ledger_for_the_entire_batch(migration_db)
     invalid_sql = "CREATE TABLE public.marker(id integer); SELECT definitely_missing_column;"
     broken = replace(
         migrations[0],
-        version="015",
-        name="015_broken.sql",
+        version="016",
+        name="016_broken.sql",
         forward=invalid_sql,
         checksum=hashlib.sha256(invalid_sql.encode()).hexdigest(),
     )
@@ -157,6 +213,7 @@ def test_concurrent_runners_apply_each_version_once(migration_db):
         "012",
         "013",
         "014",
+        "015",
     )
 
 
@@ -180,6 +237,7 @@ def test_rollback_only_targets_the_latest_applied_version(migration_db):
         "012",
         "013",
         "014",
+        "015",
     )
 
 
@@ -191,6 +249,7 @@ def test_cli_status_apply_and_rollback_use_only_explicit_admin_environment(migra
     env = {"DATABASE_URL": url}
     assert main(["status"], env=env) == 0
     assert main(["apply"], env=env) == 0
+    assert main(["rollback", "--version", "015"], env=env) == 0
     assert main(["rollback", "--version", "014"], env=env) == 0
     assert main(["rollback", "--version", "013"], env=env) == 0
     assert main(["rollback", "--version", "012"], env=env) == 0
@@ -240,6 +299,7 @@ def test_upgrade_moves_existing_data_and_removes_legacy_schema(migration_db):
         "012",
         "013",
         "014",
+        "015",
     )
     assert migration_db.execute("SELECT to_regnamespace('supermarket')").fetchone()[0] is None
     assert (
@@ -263,6 +323,7 @@ def test_upgrade_moves_existing_data_and_removes_legacy_schema(migration_db):
         "012",
         "013",
         "014",
+        "015",
     )
 
 
@@ -293,6 +354,7 @@ def test_xml_migration_preserves_known_existing_values_and_removes_old_columns(m
         "012",
         "013",
         "014",
+        "015",
     )
     assert migration_db.execute(
         "SELECT item_code,item_name,item_price,quantity,unit_qty,price_update_time "
@@ -308,6 +370,7 @@ def test_xml_migration_preserves_known_existing_values_and_removes_old_columns(m
     assert not columns.intersection(
         {"compatibility_metadata", "source_updated_at", "newest_source_updated_at", "name", "price"}
     )
+    rollback_migration(migration_db, migrations, version="015")
     rollback_migration(migration_db, migrations, version="014")
     rollback_migration(migration_db, migrations, version="013")
     rollback_migration(migration_db, migrations, version="012")
@@ -341,6 +404,7 @@ def test_legacy_rollback_refuses_unrepresentable_raw_values_without_losing_rows(
         "VALUES ('victory','001','not numeric',1,%s,'IL')",
         (run.id,),
     )
+    rollback_migration(migration_db, migrations, version="015")
     rollback_migration(migration_db, migrations, version="014")
     rollback_migration(migration_db, migrations, version="013")
     rollback_migration(migration_db, migrations, version="012")
@@ -389,6 +453,7 @@ def test_search_token_backfill_preserves_names_and_matches_existing_token_rules(
         "012",
         "013",
         "014",
+        "015",
     )
     assert migration_db.execute("SELECT count(*) FROM public.products").fetchone()[0] == len(cases)
     for i, case in enumerate(cases):
@@ -435,6 +500,7 @@ def test_duplicate_field_migration_merges_values_without_overwriting_canonical_d
         "012",
         "013",
         "014",
+        "015",
     )
     assert migration_db.execute(
         "SELECT manufacture_name,b_is_weighted,price_update_time,item_name,name_tokens "
