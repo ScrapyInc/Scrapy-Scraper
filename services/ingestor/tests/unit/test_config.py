@@ -1,25 +1,45 @@
 import pytest
 
-from ingestor.config import ConfigurationError, load_embedding_settings, load_settings
+from ingestor.config import (
+    ConfigurationError,
+    load_embedding_service_settings,
+    load_embedding_settings,
+    load_settings,
+)
 from ingestor.embeddings.text import CONTRACT
 
+EMBEDDING_ENV = {
+    "ZILLIZ_URI": "https://cluster.example.test",
+    "ZILLIZ_TOKEN": "synthetic-zilliz-token",
+    "ZILLIZ_COLLECTION": "products",
+    "EMBEDDING_API_KEY": "synthetic-embedding-key",
+}
 
-def test_embedding_settings_default_to_the_existing_contract_and_full_backfill():
+
+def test_embedding_settings_default_to_the_gemini_contract_and_full_backfill():
     settings = load_embedding_settings({})
     assert settings.contract == CONTRACT
+    assert settings.contract.model == "gemini-embedding-2"
+    assert settings.contract.dimensions == 768
+    assert settings.concurrency == 1
     assert settings.name_terms == ()
+    assert load_settings({}).embedding_batch_size == 100
 
 
 def test_embedding_settings_preserve_field_order_and_normalize_whole_words():
     settings = load_embedding_settings(
         {
-            "EMBEDDING_MODEL": " nvidia/another-model ",
+            "EMBEDDING_MODEL": " another-model ",
+            "EMBEDDING_DIMENSIONS": "1536",
+            "EMBEDDING_CONCURRENCY": "4",
             "EMBEDDING_PRODUCT_FIELDS": "unit_qty, item_name",
             "EMBEDDING_REVISION": "2",
             "EMBEDDING_BACKFILL_NAME_TERMS": "Milk, חלב, MILK",
         }
     )
-    assert settings.contract.model == "nvidia/another-model"
+    assert settings.contract.model == "another-model"
+    assert settings.contract.dimensions == 1536
+    assert settings.concurrency == 4
     assert settings.contract.product_fields == ("unit_qty", "item_name")
     assert settings.contract.revision == 2
     assert settings.name_terms == ("milk", "חלב")
@@ -30,6 +50,17 @@ def test_embedding_settings_preserve_field_order_and_normalize_whole_words():
     [
         ("EMBEDDING_MODEL", ""),
         ("EMBEDDING_MODEL", "https://example.test/model"),
+        ("EMBEDDING_MODEL", "models/gemini-embedding-2"),
+        ("EMBEDDING_MODEL", "vendor/model"),
+        ("EMBEDDING_MODEL", "gemini embedding-2"),
+        ("EMBEDDING_DIMENSIONS", "127"),
+        ("EMBEDDING_DIMENSIONS", "3073"),
+        ("EMBEDDING_DIMENSIONS", "1.5"),
+        ("EMBEDDING_DIMENSIONS", ""),
+        ("EMBEDDING_CONCURRENCY", "0"),
+        ("EMBEDDING_CONCURRENCY", "9"),
+        ("EMBEDDING_CONCURRENCY", "1.5"),
+        ("EMBEDDING_CONCURRENCY", ""),
         ("EMBEDDING_PRODUCT_FIELDS", ""),
         ("EMBEDDING_PRODUCT_FIELDS", "item_name,"),
         ("EMBEDDING_PRODUCT_FIELDS", "item_name,item_name"),
@@ -43,6 +74,68 @@ def test_embedding_settings_preserve_field_order_and_normalize_whole_words():
 def test_invalid_embedding_settings_report_the_setting(name, value):
     with pytest.raises(ConfigurationError, match=name):
         load_embedding_settings({name: value})
+
+
+@pytest.mark.parametrize("value", ["0", "101", "1.5", "", "synthetic-secret"])
+def test_embedding_batch_size_is_bounded_to_100(value):
+    with pytest.raises(ConfigurationError) as error:
+        load_settings({"EMBEDDING_BATCH_SIZE": value})
+    assert "EMBEDDING_BATCH_SIZE" in str(error.value)
+    assert "synthetic-secret" not in str(error.value)
+
+
+def test_embedding_dimensions_accept_the_inclusive_bounds():
+    assert load_embedding_settings({"EMBEDDING_DIMENSIONS": "128"}).contract.dimensions == 128
+    assert load_embedding_settings({"EMBEDDING_DIMENSIONS": "3072"}).contract.dimensions == 3072
+
+
+def test_embedding_concurrency_accepts_the_inclusive_bounds():
+    assert load_embedding_settings({"EMBEDDING_CONCURRENCY": "1"}).concurrency == 1
+    assert load_embedding_settings({"EMBEDDING_CONCURRENCY": "8"}).concurrency == 8
+
+
+def test_embedding_service_settings_require_a_trimmed_api_key():
+    settings = load_embedding_service_settings(EMBEDDING_ENV | {"EMBEDDING_API_KEY": "  key  "})
+    assert settings.embedding_api_key == "key"
+    assert "key" not in repr(settings)
+    with pytest.raises(ConfigurationError, match="EMBEDDING_API_KEY"):
+        load_embedding_service_settings({**EMBEDDING_ENV, "EMBEDDING_API_KEY": "   "})
+    env = dict(EMBEDDING_ENV)
+    del env["EMBEDDING_API_KEY"]
+    with pytest.raises(ConfigurationError, match="EMBEDDING_API_KEY"):
+        load_embedding_service_settings(env)
+
+
+def test_nvidia_nim_key_is_no_longer_accepted():
+    env = dict(EMBEDDING_ENV)
+    del env["EMBEDDING_API_KEY"]
+    with pytest.raises(ConfigurationError, match="EMBEDDING_API_KEY"):
+        load_embedding_service_settings(env | {"NVIDIA_NIM_KEY": "synthetic-nvidia-key"})
+
+
+def test_embedding_base_url_defaults_to_google_and_strips_one_trailing_slash():
+    settings = load_embedding_service_settings(EMBEDDING_ENV)
+    assert settings.embedding_base_url == "https://generativelanguage.googleapis.com/v1beta"
+    settings = load_embedding_service_settings(
+        EMBEDDING_ENV | {"EMBEDDING_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/"}
+    )
+    assert settings.embedding_base_url == "https://generativelanguage.googleapis.com/v1beta"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://generativelanguage.googleapis.com/v1beta",
+        "https://user:pass@generativelanguage.googleapis.com/v1beta",
+        "https://user@generativelanguage.googleapis.com/v1beta",
+        "https://generativelanguage.googleapis.com/v1beta?key=secret",
+        "https://generativelanguage.googleapis.com/v1beta#fragment",
+        "not a url",
+    ],
+)
+def test_embedding_base_url_rejects_non_https_or_decorated_urls(value):
+    with pytest.raises(ConfigurationError, match="EMBEDDING_BASE_URL"):
+        load_embedding_service_settings(EMBEDDING_ENV | {"EMBEDDING_BASE_URL": value})
 
 
 def test_defaults_are_spec_defaults_without_database_requirement():

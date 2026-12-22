@@ -2,7 +2,14 @@ from dataclasses import replace
 
 import pytest
 
-from ingestor.embeddings.text import EmbeddingContract, embedding_text, fingerprint
+from ingestor.embeddings.text import (
+    CONTRACT,
+    EmbeddingContract,
+    contract_from_record,
+    document_text,
+    embedding_text,
+    fingerprint,
+)
 
 
 def test_formats_source_text_without_product_identity_or_price():
@@ -42,7 +49,54 @@ def test_manufacturer_and_package_alone_are_ineligible():
     assert embedding_text({"item_name": "\t", "manufacture_name": "Dairy", "quantity": "1"}) is None
 
 
-def test_default_passage_matches_the_fingerprint_of_existing_revisions():
+def test_gemini_2_document_text_uses_the_literal_pipe_format_without_task_type():
+    passage = "Milk\nDairy\n1 L"
+    assert document_text(passage, CONTRACT) == "title: none | text: Milk\nDairy\n1 L"
+    gemini_2 = EmbeddingContract(model="gemini-embedding-2")
+    assert document_text(passage, gemini_2) == f"title: none | text: {passage}"
+
+
+def test_gemini_1_document_text_stays_raw_passage_text():
+    contract = EmbeddingContract(model="gemini-embedding-001")
+    passage = "Milk\nDairy\n1 L"
+    assert document_text(passage, contract) == passage
+    assert contract.task == "RETRIEVAL_DOCUMENT"
+
+
+def test_default_contract_is_gemini_2_with_retrieval_document_task():
+    assert CONTRACT.model == "gemini-embedding-2"
+    assert CONTRACT.task == "RETRIEVAL_DOCUMENT"
+    assert CONTRACT.dimensions == 768
+    assert CONTRACT.text_version == 2
+
+
+def test_contract_from_record_ignores_obsolete_nvidia_and_dual_vector_keys():
+    record = {
+        "text_version": 1,
+        "model": "nvidia/nemotron-3.5-embed-8b",
+        "input_type": "passage",
+        "short_dimensions": 768,
+        "dimensions": 2048,
+        "product_fields": ["item_name", "quantity"],
+        "revision": 3,
+    }
+    contract = contract_from_record(record)
+    assert contract == EmbeddingContract(
+        text_version=1,
+        model="nvidia/nemotron-3.5-embed-8b",
+        dimensions=2048,
+        product_fields=("item_name", "quantity"),
+        revision=3,
+    )
+    assert not hasattr(contract, "input_type")
+    assert not hasattr(contract, "short_dimensions")
+
+
+def test_contract_from_record_defaults_to_the_current_contract():
+    assert contract_from_record(None) is CONTRACT
+
+
+def test_default_passage_fingerprint_tracks_the_current_contract():
     passage = embedding_text(
         {
             "item_name": "Milk",
@@ -53,9 +107,8 @@ def test_default_passage_matches_the_fingerprint_of_existing_revisions():
         }
     )
     assert passage == "Milk\nDairy\n1 L"
-    assert (
-        fingerprint(passage) == "44ba94fbf42c0e8234740739e69e261effcb721cf3ac99ad50a9e7ab38fd7647"
-    )
+    assert fingerprint(passage) == fingerprint(passage, CONTRACT)
+    assert fingerprint(passage) != fingerprint(passage, replace(CONTRACT, text_version=1))
 
 
 def test_custom_passage_uses_only_selected_fields_in_order():
@@ -75,11 +128,10 @@ def test_custom_passage_uses_only_selected_fields_in_order():
 @pytest.mark.parametrize(
     "changes",
     [
-        {"text_version": 2},
-        {"model": "another-model"},
-        {"input_type": "query"},
+        {"text_version": 3},
+        {"model": "gemini-embedding-001"},
+        {"task": "RETRIEVAL_QUERY"},
         {"dimensions": 1024},
-        {"short_dimensions": 512},
         {"product_fields": ("quantity", "unit_qty", "item_name")},
         {"revision": 2},
     ],

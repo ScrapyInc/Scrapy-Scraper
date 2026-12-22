@@ -14,13 +14,12 @@ class EnvironmentFileError(ValueError):
     """Static diagnostic code; never contains file contents or parser details."""
 
 
-def _project_root() -> Path | None:
-    # Fixed checkout anchor or explicit launch directory, never a parent search.
+def _project_root() -> Path:
+    # Checkout root when running from source, otherwise the launch directory.
     checkout = Path(__file__).resolve().parents[4]
-    if (checkout / "SPEC-supermarket-scraper.md").is_file():
+    if (checkout / "services" / "ingestor" / "pyproject.toml").is_file():
         return checkout
-    launch = Path.cwd().resolve()
-    return launch if (launch / "SPEC-supermarket-scraper.md").is_file() else None
+    return Path.cwd().resolve()
 
 
 def load_environment(
@@ -32,8 +31,6 @@ def load_environment(
     if env is not None:
         return dict(env)
     project = _project_root() if root is None else root.resolve()
-    if project is None:
-        return dict(os.environ)
     path = project / ".env"
     if path.is_symlink() or not path.resolve().is_relative_to(project):
         raise EnvironmentFileError("ENV_FILE_OUTSIDE_PROJECT")

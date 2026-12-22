@@ -19,6 +19,7 @@ class ConfigurationError(ValueError):
 class EmbeddingSettings:
     contract: EmbeddingContract = CONTRACT
     name_terms: tuple[str, ...] = ()
+    concurrency: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +38,7 @@ class Settings:
     app_version: str
     chains: tuple[Chain, ...]
     feeds: tuple[Feed, ...]
-    embedding_batch_size: int = 16
+    embedding_batch_size: int = 100
     embedding: EmbeddingSettings = field(default_factory=EmbeddingSettings)
 
     def feed(self, feed_id: str) -> Feed:
@@ -99,6 +100,20 @@ def _positive(
         raise ConfigurationError(f"{name} must be a positive integer{limit}") from None
 
 
+def _bounded_integer(
+    env: Mapping[str, str], name: str, default: int, minimum: int, maximum: int
+) -> int:
+    try:
+        value = int(env.get(name, str(default)))
+        if value < minimum or value > maximum:
+            raise ValueError
+        return value
+    except ValueError:
+        raise ConfigurationError(
+            f"{name} must be an integer between {minimum} and {maximum}"
+        ) from None
+
+
 def parse_embedding_name_terms(value: str) -> tuple[str, ...]:
     groups = [tokenize(part) for part in value.split(",")]
     if any(len(group) != 1 for group in groups):
@@ -108,8 +123,11 @@ def parse_embedding_name_terms(value: str) -> tuple[str, ...]:
 
 def load_embedding_settings(env: Mapping[str, str]) -> EmbeddingSettings:
     model = env.get("EMBEDDING_MODEL", CONTRACT.model).strip()
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*(?:/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?", model):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", model):
         raise ConfigurationError("EMBEDDING_MODEL must be a valid model identifier")
+
+    dimensions = _bounded_integer(env, "EMBEDDING_DIMENSIONS", CONTRACT.dimensions, 128, 3072)
+    concurrency = _bounded_integer(env, "EMBEDDING_CONCURRENCY", 1, 1, 8)
 
     field_list = env.get("EMBEDDING_PRODUCT_FIELDS", ",".join(DEFAULT_PRODUCT_FIELDS))
     product_fields = tuple(name.strip() for name in field_list.split(","))
@@ -127,8 +145,11 @@ def load_embedding_settings(env: Mapping[str, str]) -> EmbeddingSettings:
             "EMBEDDING_BACKFILL_NAME_TERMS must contain comma-separated single name tokens"
         ) from None
     return EmbeddingSettings(
-        EmbeddingContract(model=model, product_fields=product_fields, revision=revision),
+        EmbeddingContract(
+            model=model, product_fields=product_fields, revision=revision, dimensions=dimensions
+        ),
         name_terms,
+        concurrency,
     )
 
 
@@ -189,7 +210,7 @@ def load_settings(
         app_version=env.get("APP_VERSION") or env.get("GITHUB_SHA") or "unknown",
         chains=CHAINS,
         feeds=FEEDS,
-        embedding_batch_size=_positive(env, "EMBEDDING_BATCH_SIZE", 16),
+        embedding_batch_size=_positive(env, "EMBEDDING_BATCH_SIZE", 100, maximum=100),
         embedding=load_embedding_settings(env),
     )
 
@@ -203,7 +224,8 @@ class VectorStoreSettings:
 
 @dataclass(frozen=True, slots=True)
 class EmbeddingServiceSettings(VectorStoreSettings):
-    nvidia_api_key: str = field(repr=False)
+    embedding_api_key: str = field(repr=False)
+    embedding_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
 
 
 def _required(env: Mapping[str, str], name: str) -> str:
@@ -235,9 +257,36 @@ def load_vector_store_settings(env: Mapping[str, str]) -> VectorStoreSettings:
     )
 
 
+def load_embedding_base_url(env: Mapping[str, str]) -> str:
+    value = env.get(
+        "EMBEDDING_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
+    ).strip()
+    if value.endswith("/"):
+        value = value[:-1]
+    try:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or any(char.isspace() for char in value)
+        ):
+            raise ValueError
+        _ = parsed.port
+    except ValueError:
+        raise ConfigurationError(
+            "EMBEDDING_BASE_URL must be an HTTPS base URL without credentials, query, or fragment"
+        ) from None
+    return value
+
+
 def load_embedding_service_settings(env: Mapping[str, str]) -> EmbeddingServiceSettings:
-    nvidia_key = _required(env, "NVIDIA_NIM_KEY")
+    api_key = _required(env, "EMBEDDING_API_KEY")
+    base_url = load_embedding_base_url(env)
     store = load_vector_store_settings(env)
     return EmbeddingServiceSettings(
-        store.zilliz_uri, store.zilliz_token, store.zilliz_collection, nvidia_key
+        store.zilliz_uri, store.zilliz_token, store.zilliz_collection, api_key, base_url
     )

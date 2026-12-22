@@ -3,21 +3,14 @@
 import argparse
 import re
 import signal
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from threading import Event, current_thread, main_thread
 from uuid import UUID
 
 from .chains import CHAINS
 from .config import ConfigurationError, load_settings, parse_embedding_name_terms
 from .embeddings.backfill import run_embedding_backfill
-from .embeddings.filtered import run_filtered_backfill
-from .embeddings.market import run_country_operation
-from .embeddings.worker import (
-    DEFAULT_DRAIN_LIMIT,
-    DEFAULT_DRAIN_SECONDS,
-    MAX_DRAIN_SECONDS,
-    run_embedding_drain,
-)
 from .environment import EnvironmentFileError, load_environment
 from .logging import create_logger
 from .logging.types import Transport
@@ -34,6 +27,44 @@ _EMBEDDING_COMMANDS = (
     "embeddings-backfill-by-name",
     *_COUNTRY_COMMANDS,
 )
+# Parsing must not import the embedding HTTP stack before a command needs it.
+DEFAULT_DRAIN_LIMIT = 128
+DEFAULT_DRAIN_SECONDS = 60
+MAX_DRAIN_SECONDS = 10_200
+
+
+@contextmanager
+def _cancel_on_sigterm() -> Iterator[Event]:
+    cancelled = Event()
+    previous = None
+    if current_thread() is main_thread():
+        previous = signal.signal(signal.SIGTERM, lambda *_: cancelled.set())
+    try:
+        yield cancelled
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def run_embedding_drain(*args, **kwargs):
+    from .embeddings.worker import run_embedding_drain as command
+
+    if "cancelled" in kwargs:
+        return command(*args, **kwargs)
+    with _cancel_on_sigterm() as cancelled:
+        return command(*args, **kwargs, cancelled=cancelled.is_set)
+
+
+def run_filtered_backfill(*args, **kwargs):
+    from .embeddings.filtered import run_filtered_backfill as command
+
+    return command(*args, **kwargs)
+
+
+def run_country_operation(*args, **kwargs):
+    from .embeddings.market import run_country_operation as command
+
+    return command(*args, **kwargs)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -112,7 +143,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     pilot.add_argument("--chains", type=_chains)
     embeddings = commands.add_parser(
-        "embeddings-drain", help="Clean retired vectors and resume due embedding work"
+        "embeddings-drain", help="Clean retired vectors and embed due products with Gemini"
     )
     drain_limit = embeddings.add_mutually_exclusive_group()
     drain_limit.add_argument("--limit", type=_embedding_limit, default=DEFAULT_DRAIN_LIMIT)
@@ -124,7 +155,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     backfill = commands.add_parser("embeddings-backfill", help="Queue pages of existing products")
     backfill.add_argument("--page-size", type=_embedding_limit, default=250)
-    backfill.add_argument("--pages", type=_embedding_limit, default=4)
+    backfill_pages = backfill.add_mutually_exclusive_group()
+    backfill_pages.add_argument("--pages", type=_embedding_limit, default=4)
+    backfill_pages.add_argument(
+        "--all",
+        action="store_true",
+        help="Continue until the catalog cursor is complete",
+    )
     backfill.add_argument("--restart", action="store_true", help="Begin a new pass from the start")
     filtered = commands.add_parser(
         "embeddings-backfill-by-name", help="Enroll and embed products matching name tokens"
@@ -221,7 +258,7 @@ def main(
                 return run_embedding_backfill(
                     connect,
                     logger,
-                    pages=args.pages,
+                    pages=None if args.all else args.pages,
                     page_size=args.page_size,
                     restart=args.restart,
                     embedding=settings.embedding,
@@ -265,11 +302,7 @@ def main(
                     error_code=str(error),
                 )
                 return 2
-            cancelled = Event()
-            previous = None
-            if current_thread() is main_thread():
-                previous = signal.signal(signal.SIGTERM, lambda *_: cancelled.set())
-            try:
+            with _cancel_on_sigterm() as cancelled:
                 parameters = dict(
                     execution_id=f"{execution_id}:{attempt}",
                     settings=settings,
@@ -293,9 +326,6 @@ def main(
                     if args.command == "refresh"
                     else run_scheduled(**parameters)
                 )
-            finally:
-                if previous is not None:
-                    signal.signal(signal.SIGTERM, previous)
         logger.error(
             "command.unavailable",
             "Collection command is not enabled yet",

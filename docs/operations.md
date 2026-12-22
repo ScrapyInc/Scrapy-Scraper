@@ -105,30 +105,88 @@ No production migration is implied by merging documentation.
 
 ## Product embedding enrollment and drain
 
-Apply migrations 007 through 011 before running embedding work.
+Apply all pending migrations through 015 before running Gemini embedding work.
 Migration 007 holds revisions and ready mappings. Migration 008 holds the
 backfill cursor. Migration 009 tracks unresolved vector writes. Migration 010
 records the settings assigned to each revision. Migration 011 associates the
-backfill cursor with its selection and settings. Review the
-existing collection and the scraper's reserved document ID range before
-enabling writes. Use the
-[embedding configuration](configuration.md#embedding-services) settings.
+backfill cursor with its selection and settings.
+
+### Migration 015 cutover and collection recreation
+
+Migration 015 is the one-way Gemini cutover. It truncates
+`public.product_embedding_revisions` and resets the backfill cursor by clearing
+its chain and item cursor, scope, and completion flag. Catalog products and
+prices are intentionally untouched. Its rollback is a no-op because truncated
+revision rows cannot be restored; after a forward re-apply, rebuild the queue
+with `embeddings-backfill --all`. Ordinary worker jobs and workflows never apply
+migrations automatically, so run `python -m ingestor.repository.migrate apply`
+explicitly with elevated credentials.
+
+The Zilliz collection must be recreated manually before enrollment. Migration
+015 does not alter the collection. The Gemini contract writes a single
+FloatVector field named `vector` whose dimension matches `EMBEDDING_DIMENSIONS`
+(default 768), with one AUTOINDEX/COSINE index on `vector`. Keep explicit Int64
+`primary_key` with Auto ID off and the scalar `country_code` field. Confirm the
+scraper's reserved document ID range is available before writing. Use the
+[embedding configuration](configuration.md#embedding-services) settings; keep
+credentials in the local process environment or GitHub Actions secrets, never
+in committed files.
+
+### Enrollment and cursor resume
 
 Use the scraper's Python 3.12 environment from the repository root:
 
-    python -m ingestor.cli embeddings-backfill --pages 4 --page-size 250
-    python -m ingestor.cli embeddings-drain --limit 128
+    python -m ingestor.cli embeddings-backfill --all --page-size 1000
 
-Backfill reads the current catalog, registers pending work and commits the
-keyset cursor with each page. A blank `EMBEDDING_BACKFILL_NAME_TERMS` selects
-the whole catalog. A comma-separated list selects any matching whole name token.
-Backfill applies `EMBEDDING_MODEL`, `EMBEDDING_PRODUCT_FIELDS`, and
-`EMBEDDING_REVISION` to the selected products. Run the same command until it
-reports completion. A change in selection or embedding settings starts at the
-beginning. Use `--restart` to start a fresh pass with the same settings. A
-normal rerun skips unchanged revisions. Publication uses the same
-chain lock and reconciliation as backfill, so chain replacements remain the
-source of truth for additions, changes, and removals.
+Dispatch Supermarket refresh with `mode=embeddings-backfill` to run this same
+enrollment command on a hosted runner. Enrollment registers PostgreSQL work for
+the whole catalog and does not call Gemini or need `EMBEDDING_API_KEY`. The
+name-term path remains a separate explicit mode: `mode=embeddings-backfill-by-name`
+with `name_terms` embeds only products matching those whole tokens.
+
+Backfill reads the current catalog, registers pending work, and commits the
+keyset cursor with each page. If an invocation is interrupted or reaches a page
+limit, rerun the same command; it resumes from the saved cursor until it reports
+completion. A change in selection or embedding settings starts at the beginning.
+Use `--restart` to start a fresh pass with the same settings. A normal rerun
+skips unchanged revisions. Backfill applies `EMBEDDING_MODEL`,
+`EMBEDDING_DIMENSIONS`, `EMBEDDING_PRODUCT_FIELDS`, and `EMBEDDING_REVISION` to
+the selected products. For local `embeddings-backfill`, a blank
+`EMBEDDING_BACKFILL_NAME_TERMS` selects the whole catalog and a comma-separated
+list selects any matching whole name token; hosted enrollment leaves it unset.
+Publication uses the same chain lock and reconciliation as backfill, so chain
+replacements remain the source of truth for additions, changes, and removals.
+
+### Separate drain and throttling
+
+Enrollment and embedding are separate invocations. After enrollment, process the
+queue with a separate drain:
+
+    python -m ingestor.cli embeddings-drain --all-due --time-budget-seconds 10200
+
+Dispatch Supermarket refresh with `mode=embeddings-drain` to run that drain on a
+hosted runner. The scheduled and manual refresh workflows also run the same
+separate drain job after publication. Normal operation uses
+`EMBEDDING_CONCURRENCY=1` and `EMBEDDING_BATCH_SIZE=100`. The one-time catalog
+rebuild may set `EMBEDDING_CONCURRENCY=4` only for that drain, then immediately
+return it to 1.
+
+After an HTTP 429 response, the drain steps concurrency down by one per backoff
+(minimum 1) and batch size down by five (minimum 1), waits using Retry-After or
+an exponential delay, and allows at most 3 backoffs within the remaining time
+budget. If the limit is reached, the drain stops and can be resumed later with
+`EMBEDDING_CONCURRENCY=1`. Other transient failures defer affected claims with
+backoff and jitter.
+
+### Steady-state refresh
+
+After the initial enrollment and drain, steady-state operation needs no manual
+backfill. Each daily refresh publishes catalog changes and registers due
+embedding work under the same contract; the separate refresh-workflow drain job
+processes it with the 10,200-second time budget. A price-only refresh keeps the
+document ID, current revision and work status. A refresh that changes text
+allocates a fresh ID under the product's current contract. Run a new backfill
+only when intentionally changing embedding settings or rebuilding the queue.
 
 Each backfill summary gives scanned, eligible, registered, and skipped totals
 for that invocation. Skipped includes ineligible products and unchanged work.
@@ -145,16 +203,15 @@ enabling retirement cleanup, stop older embedding writers and confirm their
 outstanding requests have settled. Keep each PostgreSQL revision queue paired
 with its original Zilliz collection.
 
-A price-only refresh keeps the document ID, current revision and work status.
-A refresh that changes text allocates a fresh ID under the product's current
-contract. The drain attempts retired vector deletion twice before embedding and
-retries remaining failures once afterward. It keeps any unconfirmed deletion
-in PostgreSQL for a later run. The final summary includes the count of retired
-rows with unresolved writes. For rollback, pause drains and consumption of
-ready mappings, then revert the writer while preserving
-the embedding tables and sequence. Run a fresh backfill with the embedding-aware
-writer before resuming use of ready mappings. Use migration rollback only after
-coordinating database and collection state under the same retention rules.
+The drain attempts retired vector deletion twice before embedding and retries
+remaining failures once afterward. It keeps any unconfirmed deletion in
+PostgreSQL for a later run. The final summary includes the count of retired rows
+with unresolved writes. For writer rollback, pause drains and consumption of
+ready mappings, then revert the writer while preserving the embedding tables and
+sequence. Run a fresh backfill with the embedding-aware writer before resuming
+use of ready mappings. Migration 015 rollback remains a no-op as described
+above; coordinate other migration rollback with database and collection state
+under the same retention rules.
 
 ### Local backfill by product name
 
@@ -167,25 +224,26 @@ $embeddingTerms = 'מים,ביצה,ביצים,קמח,סוכר,מלח,שמרים,
 ```
 
 After checking the counts, run the same command without `--dry-run` to process
-all matches. Configure `NVIDIA_NIM_KEY`, `ZILLIZ_URI`, `ZILLIZ_TOKEN`, and
+all matches. Configure `EMBEDDING_API_KEY`, `ZILLIZ_URI`, `ZILLIZ_TOKEN`, and
 `ZILLIZ_COLLECTION` in the local environment for the write run. Keep the
 local process running until the summary reports `complete=true`.
 
 The filter matches any listed whole token using the catalog's product-name
 tokenizer. For example, `סוכר חום` matches `סוכר`. Each page registers
-and claims only matching revisions, and each product gets both vector
-dimensions. Rerun with the same terms after an interruption or a provider
+and claims only matching revisions, and each product gets the single named
+`vector`. Rerun with the same terms after an interruption or a provider
 retry delay. Completed revisions are reused, and outstanding leases become
 claimable when they expire. Unrelated work stays outside the command's drain,
 and the full-catalog backfill cursor is independent.
 
 ### Hosted pilot
 
-Run an authorized pilot on the actual hosted runner against the existing
-collection before a bulk backfill or enabling automatic drains. Before writing,
-confirm explicit INT64 primary_key with Auto ID off, FLOAT_VECTOR fields
-vector2048 and vector768 with their named dimensions, and AUTOINDEX/COSINE
-on both. Confirm the scraper's ID range is reserved. Capture the ready
+Run an authorized pilot on the actual hosted runner against the recreated
+collection before a bulk enrollment or enabling automatic drains. Before writing,
+confirm explicit INT64 primary_key with Auto ID off, the single FloatVector field
+named `vector` with dimension `EMBEDDING_DIMENSIONS` (default 768), the scalar
+`country_code` field, and one AUTOINDEX/COSINE index on `vector`. Confirm the
+scraper's ID range is reserved. Capture the ready
 mapping count, existing Zilliz storage, and row count at baseline.
 
 Pause other drainers during the measurement. Dispatch the refresh workflow in
@@ -195,14 +253,15 @@ two distinct product keys with the same formatted passage. The hosted drain
 claims only these document IDs. If the time budget interrupts the pilot, resume
 only for the remaining pilot work after confirming the queue contains only
 that cohort. A second pilot dispatch requires an empty revision queue.
-Confirm the two products have different ready IDs and both vectors per
+Confirm the two products have different ready IDs and one `vector` per
 document, without logging the passages or vectors.
 
 Record elapsed time, the increase in distinct ready documents, retry and failed
 counts, superseded rows, and storage before and after. Divide the number of
 new ready documents by elapsed minutes. Compare the storage change and
 throughput against the current eligible catalog count. The raw float32 vector
-payload is 11,264 bytes per product. Allow additional capacity for indexes,
+payload is `4 * EMBEDDING_DIMENSIONS` bytes per product (3,072 bytes at 768
+dimensions). Allow additional capacity for indexes,
 metadata, and superseded rows. Record measurements in the
 [pilot evidence](pilot-results.md#embedding-ingestion) before authorizing bulk
 draining.

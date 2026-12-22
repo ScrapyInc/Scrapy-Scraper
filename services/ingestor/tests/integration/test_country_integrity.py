@@ -17,7 +17,7 @@ def test_country_enforcement_sweeps_old_rows_and_rejects_invalid_writes(migratio
         "VALUES ('victory','existing','10.50',2,%s)",
         (run.id,),
     )
-    assert apply_migrations(db, migrations) == ("014",)
+    assert apply_migrations(db, migrations) == ("014", "015")
     assert db.execute(
         "SELECT item_price,sample_count,country_code FROM public.products"
     ).fetchone() == (
@@ -41,6 +41,7 @@ def test_country_enforcement_sweeps_old_rows_and_rejects_invalid_writes(migratio
         db.execute("INSERT INTO public.chains(id,display_name) VALUES ('new','New')")
     db.execute(insert, ("next", run.id, "IL"))
 
+    rollback_migration(db, migrations, version="015")
     rollback_migration(db, migrations, version="014")
     db.execute(insert, ("old-writer", run.id, None))
     assert db.execute(

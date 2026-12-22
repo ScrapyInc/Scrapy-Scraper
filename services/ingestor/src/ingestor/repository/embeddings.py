@@ -69,23 +69,20 @@ def reconcile(
 
 
 def reconcile_publication(
-    connection: psycopg.Connection, chain_id: str, products: Mapping[str, Mapping[str, str]]
+    connection: psycopg.Connection,
+    chain_id: str,
+    products: Mapping[str, Mapping[str, str]],
+    *,
+    contract: EmbeddingContract = CONTRACT,
 ) -> None:
-    """Keep each current product's contract and enroll unassigned products with the default."""
-    assigned = {
-        code: contract_from_record(record)
-        for code, record in connection.execute(
-            "SELECT item_code, contract FROM public.product_embedding_revisions "
-            "WHERE chain_id=%s AND is_current AND contract IS NOT NULL",
-            (chain_id,),
-        )
-    }
-    passages: dict[EmbeddingContract, dict[str, str | None]] = defaultdict(dict)
-    for code, fields in products.items():
-        contract = assigned.get(code, CONTRACT)
-        passages[contract][code] = embedding_text(fields, contract)
-    for contract, group in passages.items():
-        reconcile(connection, chain_id, group, contract=contract)
+    """Enroll every current product under the active contract.
+
+    Revisions enrolled under a previous contract are replaced when the active
+    contract changes (for example a new model or embedding dimensions); a
+    per-row contract stored earlier never pins a product to a stale contract.
+    """
+    passages = {code: embedding_text(fields, contract) for code, fields in products.items()}
+    reconcile(connection, chain_id, passages, contract=contract)
 
 
 def lock_catalog(connection: psycopg.Connection, chain_id: str) -> None:
@@ -229,28 +226,111 @@ class ClaimedEmbedding:
     contract: EmbeddingContract = CONTRACT
 
 
-def begin_vector_write(connection: psycopg.Connection, job: ClaimedEmbedding) -> bool | None:
-    """Commit the write marker, returning its previous value or None for a stale claim."""
+def begin_vector_writes(
+    connection: psycopg.Connection, jobs: Sequence[ClaimedEmbedding]
+) -> dict[int, bool]:
+    """Commit markers before remote writes and return prior flags for live claims by ID.
+
+    The caller holds document advisory locks from before this call through completion.
+    """
     _require_idle(connection)
+    if not jobs:
+        return {}
+
     with connection.transaction():
         _timeouts(connection)
-        row = connection.execute(
+        rows = connection.execute(
             """
-            SELECT vector_write_unresolved FROM public.product_embedding_revisions
-            WHERE document_id=%s AND is_current AND status='pending'
-              AND lease_token=%s AND lease_expires_at > clock_timestamp()
-            FOR UPDATE
+            WITH locked AS MATERIALIZED (
+                SELECT revision.document_id, revision.lease_expires_at,
+                       revision.vector_write_unresolved
+                FROM public.product_embedding_revisions AS revision
+                JOIN unnest(%s::bigint[], %s::uuid[]) AS claim(document_id, token)
+                  ON revision.document_id = claim.document_id AND revision.lease_token = claim.token
+                WHERE revision.is_current AND revision.status = 'pending'
+                  AND revision.lease_expires_at > statement_timestamp()
+                ORDER BY revision.document_id
+                FOR UPDATE OF revision
+            )
+            UPDATE public.product_embedding_revisions AS revision
+            SET vector_write_unresolved = true
+            FROM locked
+            WHERE revision.document_id = locked.document_id
+              AND locked.lease_expires_at > clock_timestamp()
+            RETURNING locked.document_id, locked.vector_write_unresolved
             """,
-            (job.document_id, job.token),
-        ).fetchone()
-        if row is None:
-            return None
+            ([job.document_id for job in jobs], [job.token for job in jobs]),
+        ).fetchall()
+    return dict(rows)
+
+
+def finish_vector_writes(
+    connection: psycopg.Connection,
+    jobs: Sequence[ClaimedEmbedding],
+    prior_unresolved: Mapping[int, bool],
+) -> tuple[int, int]:
+    """Finish confirmed writes using the flags from begin_vector_writes. Return ready, stale."""
+    _require_idle(connection)
+    marked_jobs = [job for job in jobs if job.document_id in prior_unresolved]
+    if not marked_jobs:
+        return 0, len(jobs)
+
+    with connection.transaction():
+        _timeouts(connection)
+        ready = connection.execute(
+            """
+            WITH locked AS MATERIALIZED (
+                SELECT revision.document_id, revision.lease_expires_at, claim.prior_unresolved
+                FROM public.product_embedding_revisions AS revision
+                JOIN unnest(%s::bigint[], %s::uuid[], %s::boolean[])
+                    AS claim(document_id, token, prior_unresolved)
+                  ON revision.document_id = claim.document_id AND revision.lease_token = claim.token
+                WHERE revision.is_current AND revision.status = 'pending'
+                  AND revision.vector_write_unresolved
+                  AND revision.lease_expires_at > statement_timestamp()
+                ORDER BY revision.document_id
+                FOR UPDATE OF revision
+            )
+            UPDATE public.product_embedding_revisions AS revision
+            SET status = 'ready', next_attempt_at = statement_timestamp(),
+                lease_token = NULL, lease_expires_at = NULL,
+                vector_write_unresolved = locked.prior_unresolved
+            FROM locked
+            WHERE revision.document_id = locked.document_id
+              AND locked.lease_expires_at > clock_timestamp()
+            """,
+            (
+                [job.document_id for job in marked_jobs],
+                [job.token for job in marked_jobs],
+                [prior_unresolved[job.document_id] for job in marked_jobs],
+            ),
+        ).rowcount
         connection.execute(
-            "UPDATE public.product_embedding_revisions SET vector_write_unresolved=true "
-            "WHERE document_id=%s",
-            (job.document_id,),
+            """
+            UPDATE public.product_embedding_revisions AS revision
+            SET vector_write_unresolved = claim.prior_unresolved,
+                lease_token = NULL, lease_expires_at = NULL
+            FROM unnest(%s::bigint[], %s::uuid[], %s::boolean[])
+                AS claim(document_id, token, prior_unresolved)
+            WHERE revision.document_id = claim.document_id
+              AND NOT revision.is_current
+              AND (
+                    revision.lease_token = claim.token
+                    OR revision.lease_token IS NULL
+              )
+            """,
+            (
+                [job.document_id for job in marked_jobs],
+                [job.token for job in marked_jobs],
+                [prior_unresolved[job.document_id] for job in marked_jobs],
+            ),
         )
-        return row[0]
+    return ready, len(jobs) - ready
+
+
+def begin_vector_write(connection: psycopg.Connection, job: ClaimedEmbedding) -> bool | None:
+    """Commit the write marker, returning its previous value or None for a stale claim."""
+    return begin_vector_writes(connection, (job,)).get(job.document_id)
 
 
 def begin_ready_vector_write(connection: psycopg.Connection, document_id: int) -> bool | None:

@@ -206,6 +206,7 @@ def run_worker(
                             logger=chain_logger,
                             failure_code=failure,
                             lease_seconds=settings.run_lease_seconds,
+                            contract=settings.embedding.contract,
                         )
                         published_any = published_any or published
                         chain_logger.info(

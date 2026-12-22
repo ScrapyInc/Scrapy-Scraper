@@ -3,7 +3,7 @@
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from itertools import groupby
 
 DEFAULT_PRODUCT_FIELDS = (
@@ -14,15 +14,16 @@ DEFAULT_PRODUCT_FIELDS = (
     "unit_qty",
 )
 _PACKAGE_FIELDS = {"quantity", "unit_qty"}
+GEMINI_2_DOCUMENT_PREFIX = "title: none | text: "
+GEMINI_2_MODEL = "gemini-embedding-2"
 
 
 @dataclass(frozen=True)
 class EmbeddingContract:
-    text_version: int = 1
-    model: str = "nvidia/nemotron-3.5-embed-8b"
-    input_type: str = "passage"
-    dimensions: int = 2048
-    short_dimensions: int = 768
+    text_version: int = 2
+    model: str = GEMINI_2_MODEL
+    task: str = "RETRIEVAL_DOCUMENT"
+    dimensions: int = 768
     product_fields: tuple[str, ...] = DEFAULT_PRODUCT_FIELDS
     revision: int = 1
 
@@ -33,7 +34,11 @@ CONTRACT = EmbeddingContract()
 def contract_from_record(record: dict | None) -> EmbeddingContract:
     if record is None:
         return CONTRACT
-    return EmbeddingContract(**(record | {"product_fields": tuple(record["product_fields"])}))
+    known = {field.name for field in fields(EmbeddingContract)}
+    data = {key: value for key, value in record.items() if key in known}
+    if "product_fields" in data:
+        data["product_fields"] = tuple(data["product_fields"])
+    return EmbeddingContract(**data)
 
 
 def embedding_text(
@@ -60,15 +65,16 @@ def embedding_text(
     return "\n".join(components) or None
 
 
+def document_text(passage: str, contract: EmbeddingContract = CONTRACT) -> str:
+    """Render the exact text sent to the embedding API for a canonical passage."""
+    if contract.model == GEMINI_2_MODEL:
+        return f"{GEMINI_2_DOCUMENT_PREFIX}{passage}"
+    return passage
+
+
 def fingerprint(text: str, contract: EmbeddingContract = CONTRACT) -> str:
-    settings = asdict(contract)
-    # Omit the new defaults to retain the exact payload used by existing revisions.
-    if contract.product_fields == DEFAULT_PRODUCT_FIELDS:
-        del settings["product_fields"]
-    if contract.revision == CONTRACT.revision:
-        del settings["revision"]
     payload = json.dumps(
-        {"text": text, **settings},
+        {"text": text, **asdict(contract)},
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
