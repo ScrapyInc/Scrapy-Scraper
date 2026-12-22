@@ -3,7 +3,8 @@
 import argparse
 import re
 import signal
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from threading import Event, current_thread, main_thread
 from uuid import UUID
 
@@ -32,10 +33,26 @@ DEFAULT_DRAIN_SECONDS = 60
 MAX_DRAIN_SECONDS = 10_200
 
 
+@contextmanager
+def _cancel_on_sigterm() -> Iterator[Event]:
+    cancelled = Event()
+    previous = None
+    if current_thread() is main_thread():
+        previous = signal.signal(signal.SIGTERM, lambda *_: cancelled.set())
+    try:
+        yield cancelled
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
 def run_embedding_drain(*args, **kwargs):
     from .embeddings.worker import run_embedding_drain as command
 
-    return command(*args, **kwargs)
+    if "cancelled" in kwargs:
+        return command(*args, **kwargs)
+    with _cancel_on_sigterm() as cancelled:
+        return command(*args, **kwargs, cancelled=cancelled.is_set)
 
 
 def run_filtered_backfill(*args, **kwargs):
@@ -285,11 +302,7 @@ def main(
                     error_code=str(error),
                 )
                 return 2
-            cancelled = Event()
-            previous = None
-            if current_thread() is main_thread():
-                previous = signal.signal(signal.SIGTERM, lambda *_: cancelled.set())
-            try:
+            with _cancel_on_sigterm() as cancelled:
                 parameters = dict(
                     execution_id=f"{execution_id}:{attempt}",
                     settings=settings,
@@ -313,9 +326,6 @@ def main(
                     if args.command == "refresh"
                     else run_scheduled(**parameters)
                 )
-            finally:
-                if previous is not None:
-                    signal.signal(signal.SIGTERM, previous)
         logger.error(
             "command.unavailable",
             "Collection command is not enabled yet",

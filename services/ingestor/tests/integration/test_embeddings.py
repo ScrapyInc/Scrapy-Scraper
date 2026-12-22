@@ -1,8 +1,10 @@
 import json
+import signal
 from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from threading import Barrier, Event, Lock
 from unittest.mock import Mock
 
 import httpx
@@ -380,6 +382,142 @@ def test_drain_command_upserts_one_sorted_batch(migration_db, monkeypatch):
     for fence in (begin, finish):
         assert [job.document_id for job in fence.call_args.args[1]] == list(passages)
     assert _write_states(db) == [("ready", False, True)] * len(passages)
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "stop_for"),
+    [(1, None), (4, None), (4, "cancelled"), (4, "deadline"), (4, "schema_error")],
+)
+def test_drain_command_shares_claim_budget(migration_db, monkeypatch, concurrency, stop_for):
+    db = migration_db
+    limit, batch_size, queued = 7, 2, 11
+    apply_migrations(db, load_migrations(ROOT))
+    if stop_for is None:
+        reconcile(db, "victory", {"old": "Retired milk"})
+    reconcile(db, "victory", {"old": None, **{str(i): f"Product {i}" for i in range(queued)}})
+    dsn = db.info.dsn
+    connections = []
+    claims = []
+    lock = Lock()
+    deadline_reached = Event()
+    first_batches = concurrency
+    short_claim = stop_for is None
+
+    def connect():
+        connection = psycopg.connect(dsn, autocommit=True)
+        connection.execute("SET ROLE supermarket_ingestor")
+        with lock:
+            connections.append(connection)
+        return connection
+
+    def record_claim(connection, count, **kwargs):
+        nonlocal short_claim
+        with lock:
+            if short_claim and count == batch_size:
+                # Simulate a short SKIP LOCKED selection with additional rows still due.
+                count -= 1
+                short_claim = False
+        jobs = claim_due(connection, count, **kwargs)
+        with lock:
+            claims.extend((connection, job.document_id) for job in jobs)
+        if stop_for == "schema_error":
+            simultaneous_batches.wait(timeout=10)
+        return jobs
+
+    def stop_after_claims():
+        if stop_for == "deadline":
+            deadline_reached.set()
+        if stop_for == "cancelled":
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+    simultaneous_batches = Barrier(concurrency, action=stop_after_claims)
+
+    def embed(passages, contract):
+        nonlocal first_batches
+        with lock:
+            first_batches -= 1
+            wait_for_peers = first_batches >= 0
+        if wait_for_peers:
+            simultaneous_batches.wait(timeout=10)
+        return (Vectors((1.0,)),) * len(passages)
+
+    embedder = Mock(spec=GeminiEmbedder)
+    embedder.embed_batch.side_effect = embed
+    vector_store = Mock(spec=ZillizVectorStore)
+    if stop_for == "schema_error":
+        vector_store.validate_schema.side_effect = RemoteError(
+            "ZILLIZ_UNAVAILABLE", http_status=503
+        )
+    capture = _Capture()
+    monkeypatch.setattr(worker, "GeminiEmbedder", lambda *_: embedder)
+    monkeypatch.setattr(worker, "ZillizVectorStore", lambda *_, **__: vector_store)
+    monkeypatch.setattr(worker, "claim_due", record_claim)
+    monkeypatch.setattr(worker, "monotonic", lambda: 60 if deadline_reached.is_set() else 0)
+
+    previous_handler = signal.getsignal(signal.SIGTERM)
+    exit_code = {"cancelled": 130, "schema_error": 1}.get(stop_for, 0)
+    assert (
+        main(
+            ["embeddings-drain", "--limit", str(limit)],
+            env={
+                "DATABASE_URL": "postgresql://worker@db.test/catalog",
+                "EMBEDDING_API_KEY": "gemini-stub",
+                "EMBEDDING_BATCH_SIZE": str(batch_size),
+                "EMBEDDING_CONCURRENCY": str(concurrency),
+                "ZILLIZ_URI": "https://zilliz.test",
+                "ZILLIZ_TOKEN": "zilliz-stub",
+                "ZILLIZ_COLLECTION": "products",
+            },
+            connection_factory=connect,
+            transport=capture,
+        )
+        == exit_code
+    )
+    assert signal.getsignal(signal.SIGTERM) is previous_handler
+    vector_store.validate_schema.assert_called_once_with()
+    assert vector_store.delete.call_count == int(stop_for is None)
+    assert len(connections) == (1 if concurrency == 1 else concurrency + 1)
+    assert all(connection.closed for connection in connections)
+    workers = connections if concurrency == 1 else connections[1:]
+    assert {connection for connection, _ in claims} == set(workers)
+    claimed_ids = {document_id for _, document_id in claims}
+    assert len(claimed_ids) == len(claims) == limit
+
+    result = next(
+        record["fields"]
+        for record in capture.records
+        if record["event"] == "embeddings.drain_finished"
+    )
+    ready = limit if stop_for is None else 0
+    assert (result["claimed_count"], result["ready_count"], result["retry_count"]) == (
+        limit,
+        ready,
+        limit - ready,
+    )
+    assert (result["failed_count"], result["stale_count"], result["contract_mismatch_count"]) == (
+        0,
+        0,
+        0,
+    )
+    if stop_for == "schema_error":
+        assert result["error_code"] == "ZILLIZ_UNAVAILABLE"
+        embedder.embed_batch.assert_not_called()
+    upserts = [
+        entry[0] for call in vector_store.upsert_batch.call_args_list for entry in call.args[0]
+    ]
+    assert len(upserts) == ready
+    assert set(upserts) == (claimed_ids if ready else set())
+    states = db.execute(
+        "SELECT document_id, status, attempts, lease_token IS NULL, lease_expires_at IS NULL "
+        "FROM public.product_embedding_revisions"
+    ).fetchall()
+    assert len(states) == queued
+    for document_id, status, attempts, no_token, no_expiry in states:
+        assert attempts == int(document_id in claimed_ids)
+        assert status == ("ready" if document_id in upserts else "pending")
+        assert no_token and no_expiry
 
 
 @pytest.mark.parametrize("fail_after_upsert", [False, True])
