@@ -392,11 +392,13 @@ def test_contract_migration_preserves_legacy_revisions_and_blocks_lossy_rollback
     assert reconcile(db, "victory", {"02": "Cream"}, contract=custom) == 1
     with pytest.raises(psycopg.errors.RaiseException, match="CUSTOM_EMBEDDING_CONTRACTS_PRESENT"):
         rollback_migration(db, migrations, version="010")
-    apply_migrations(db, migrations)
+    assert apply_migrations(db, migrations[:14]) == ("011", "012", "013", "014")
     legacy_job, custom_job = sorted(claim_due(db, 10), key=lambda job: job.document_id)
     assert legacy_job.document_id == legacy_id
     assert legacy_job.contract == CONTRACT
     assert custom_job.contract == custom
+    assert apply_migrations(db, migrations) == ("015",)
+    assert claim_due(db, 10) == ()
 
 
 def test_backfill_all_resumes_saved_cursor_beyond_default_pages(migration_db):
