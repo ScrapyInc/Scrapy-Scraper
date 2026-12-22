@@ -305,6 +305,26 @@ def finish_vector_writes(
                 [prior_unresolved[job.document_id] for job in marked_jobs],
             ),
         ).rowcount
+        connection.execute(
+            """
+            UPDATE public.product_embedding_revisions AS revision
+            SET vector_write_unresolved = claim.prior_unresolved,
+                lease_token = NULL, lease_expires_at = NULL
+            FROM unnest(%s::bigint[], %s::uuid[], %s::boolean[])
+                AS claim(document_id, token, prior_unresolved)
+            WHERE revision.document_id = claim.document_id
+              AND NOT revision.is_current
+              AND (
+                    revision.lease_token = claim.token
+                    OR revision.lease_token IS NULL
+              )
+            """,
+            (
+                [job.document_id for job in marked_jobs],
+                [job.token for job in marked_jobs],
+                [prior_unresolved[job.document_id] for job in marked_jobs],
+            ),
+        )
     return ready, len(jobs) - ready
 
 

@@ -14,8 +14,9 @@ from ingestor.chains import Chain, Feed
 from ingestor.cli import main
 from ingestor.config import load_settings
 from ingestor.embeddings import filtered, worker
-from ingestor.embeddings.client import NvidiaEmbedder
+from ingestor.embeddings.client import GeminiEmbedder
 from ingestor.embeddings.remote import RemoteError
+from ingestor.embeddings.text import GEMINI_2_DOCUMENT_PREFIX
 from ingestor.embeddings.vector_store import ZillizVectorStore
 from ingestor.embeddings.worker import drain
 from ingestor.logging import create_logger
@@ -584,17 +585,22 @@ class EmbeddingServices:
         assert self.db.execute("SELECT count(*) FROM public.chain_leases").fetchone() == (0,)
         body = json.loads(request.content)
         path = request.url.path
-        if path == "/v1/embeddings":
-            self.batches.append(body["input"])
-            self.models.append(body["model"])
-            if self.failure == "nvidia":
-                return httpx.Response(429, headers={"Retry-After": "20"})
-            if self.failure == "input" and (
-                len(body["input"]) > 1 or "Invalid" in body["input"][0]
-            ):
+        if path.endswith(":batchEmbedContents"):
+            requests = body["requests"]
+            passages = []
+            for item in requests:
+                text = item["content"]["parts"][0]["text"]
+                if text.startswith(GEMINI_2_DOCUMENT_PREFIX):
+                    text = text.removeprefix(GEMINI_2_DOCUMENT_PREFIX)
+                passages.append(text)
+            self.batches.append(passages)
+            self.models.append(requests[0]["model"].removeprefix("models/"))
+            if self.failure == "gemini":
+                return httpx.Response(503)
+            if self.failure == "input" and (len(requests) > 1 or "Invalid" in passages[0]):
                 return httpx.Response(413)
-            data = [{"index": i, "embedding": [1.0] * 2048} for i, _ in enumerate(body["input"])]
-            return httpx.Response(200, json={"data": data})
+            values = [1.0, *([0.0] * 767)]
+            return httpx.Response(200, json={"embeddings": [{"values": values} for _ in passages]})
         if path.endswith("/collections/describe"):
             data = {
                 "autoId": False,
@@ -605,18 +611,13 @@ class EmbeddingServices:
                         "type": "VarChar",
                         "params": [{"key": "max_length", "value": "2"}],
                     },
-                    *[
-                        {
-                            "name": name,
-                            "type": "FloatVector",
-                            "params": [{"key": "dim", "value": dimension}],
-                        }
-                        for name, dimension in (("vector2048", "2048"), ("vector768", "768"))
-                    ],
+                    {
+                        "name": "vector",
+                        "type": "FloatVector",
+                        "params": [{"key": "dim", "value": "768"}],
+                    },
                 ],
-                "indexes": [
-                    {"fieldName": name, "indexName": name} for name in ("vector2048", "vector768")
-                ],
+                "indexes": [{"fieldName": "vector", "indexName": "vector"}],
             }
         elif path.endswith("/indexes/describe"):
             data = [
@@ -646,25 +647,29 @@ class EmbeddingServices:
             ]
         else:
             assert path.endswith("/entities/upsert")
-            (row,) = body["data"]
-            document = row["primary_key"]
+            rows = body["data"]
             if self.before_write is not None:
                 self.before_write()
-            self.writes.append(document)
-            if body.get("partialUpdate"):
-                self.rows[document].update(row)
-            else:
-                self.rows[document] = row
+            for row in rows:
+                document = row["primary_key"]
+                self.writes.append(document)
+                if body.get("partialUpdate"):
+                    self.rows[document].update(row)
+                else:
+                    self.rows[document] = row
             if self.failure == "zilliz":
                 raise httpx.ReadTimeout("fixture: write committed before response")
-            data = {"upsertCount": 1, "upsertIds": [str(document)]}
+            data = {
+                "upsertCount": len(rows),
+                "upsertIds": [str(row["primary_key"]) for row in rows],
+            }
         return httpx.Response(200, json={"code": 0, "data": data})
 
     def drain(self, *, limit=16):
         with httpx.Client(transport=httpx.MockTransport(self)) as http:
             return drain(
                 self.db,
-                NvidiaEmbedder(http, "stub"),
+                GeminiEmbedder(http, "stub", "https://gemini.test/v1beta"),
                 ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
                 batch_size=16,
                 limit=limit,
@@ -701,7 +706,7 @@ def test_filtered_backfill_only_sends_matching_names_and_resumes(harness, monkey
             "UPDATE public.product_embedding_revisions SET status='ready' WHERE item_code='05'"
         )
 
-    services = EmbeddingServices(db, "nvidia")
+    services = EmbeddingServices(db, "gemini")
     client = httpx.Client
     monkeypatch.setattr(
         filtered.httpx, "Client", lambda **_: client(transport=httpx.MockTransport(services))
@@ -710,7 +715,8 @@ def test_filtered_backfill_only_sends_matching_names_and_resumes(harness, monkey
     args = ["embeddings-backfill-by-name", "--name-terms", "סוכר, קמח, מים, סוכר"]
     database = {"DATABASE_URL": "postgresql://worker@db.test/catalog"}
     env = database | {
-        "NVIDIA_NIM_KEY": "stub",
+        "EMBEDDING_API_KEY": "stub",
+        "EMBEDDING_BASE_URL": "https://gemini.test/v1beta",
         "ZILLIZ_URI": "https://zilliz.test",
         "ZILLIZ_TOKEN": "stub",
         "ZILLIZ_COLLECTION": "products",
@@ -732,8 +738,7 @@ def test_filtered_backfill_only_sends_matching_names_and_resumes(harness, monkey
     assert services.batches == [["סוכר חום"], ["סוכר חום"], ["קמח וסוכר"]]
     assert len(services.rows) == 2
     for row in services.rows.values():
-        assert len(row["vector2048"]) == 2048
-        assert len(row["vector768"]) == 768
+        assert len(row["vector"]) == 768
     assert db.execute(
         "SELECT item_code, status FROM public.product_embedding_revisions ORDER BY item_code"
     ).fetchall() == [("01", "ready"), ("02", "ready"), ("05", "ready"), ("06", "pending")]
@@ -744,7 +749,7 @@ def test_filtered_backfill_only_sends_matching_names_and_resumes(harness, monkey
     ).fetchone() == (None, None, False)
 
 
-@pytest.mark.parametrize("failure", [None, "nvidia", "zilliz"])
+@pytest.mark.parametrize("failure", [None, "gemini", "zilliz"])
 def test_embeddings_after_publication_and_resume_follow_same_document_ids(harness, failure):
     db, _, connections = harness
     services = EmbeddingServices(db, failure)
@@ -771,11 +776,10 @@ def test_embeddings_after_publication_and_resume_follow_same_document_ids(harnes
 
     if failure:
         assert initial.retry == 2
-        assert initial.stopped_for in {"NVIDIA_UNAVAILABLE", "ZILLIZ_UNAVAILABLE"}
-        if failure == "nvidia":
+        assert initial.stopped_for in {"GEMINI_UNAVAILABLE", "ZILLIZ_UNAVAILABLE"}
+        if failure == "gemini":
             assert db.execute(
-                "SELECT bool_and(next_attempt_at > now() + interval '15 seconds') "
-                "FROM public.product_embedding_revisions"
+                "SELECT bool_and(next_attempt_at > now()) FROM public.product_embedding_revisions"
             ).fetchone() == (True,)
         assert services.drain().claimed == 0
         db.execute("UPDATE public.product_embedding_revisions SET next_attempt_at=now()")
@@ -788,14 +792,16 @@ def test_embeddings_after_publication_and_resume_follow_same_document_ids(harnes
     assert {row[0] for row in ready} == services.rows.keys()
     assert len(ready) == 2
     for row in services.rows.values():
-        assert len(row["vector2048"]) == 2048
-        assert len(row["vector768"]) == 768
-    if failure == "zilliz":
-        assert services.writes.count(services.writes[0]) == 2
-        assert db.execute(
-            "SELECT document_id FROM public.product_embedding_revisions "
-            "WHERE vector_write_unresolved"
-        ).fetchall() == [(services.writes[0],)]
+        assert len(row["vector"]) == 768
+        if failure == "zilliz":
+            assert services.writes.count(services.writes[0]) == 2
+            assert {
+                row[0]
+                for row in db.execute(
+                    "SELECT document_id FROM public.product_embedding_revisions "
+                    "WHERE vector_write_unresolved"
+                )
+            } == set(services.writes)
 
 
 def test_embedded_input_is_split_and_only_bad_passage_fails(harness):
@@ -930,7 +936,7 @@ def test_restart_after_acknowledged_upsert_before_database_completion(harness, m
         raise RuntimeError("fixture: process stopped before the ready update")
 
     with monkeypatch.context() as patch:
-        patch.setattr(worker, "finish_claim", interrupted)
+        patch.setattr(worker, "finish_vector_writes", interrupted)
         with pytest.raises(RuntimeError, match="fixture: process stopped"):
             services.drain()
     assert len(services.rows) == 1
@@ -1019,7 +1025,7 @@ def test_mixed_queue_uses_enrolled_models_and_skips_corrupt_fingerprints(harness
     from ingestor.embeddings.text import CONTRACT
 
     db, _, _ = harness
-    custom = replace(CONTRACT, model="test/custom-embed")
+    custom = replace(CONTRACT, model="custom-embed")
     with db.transaction():
         reconcile(db, "victory", {"01": "Default"})
         reconcile(db, "victory", {"02": "Custom", "03": "Corrupt"}, contract=custom)
@@ -1118,7 +1124,7 @@ def test_lifecycle_runs_cleanup_retries_around_embedding(harness, provider_pause
 
     events = []
     failures = dict(zip(retired, (1, 2, 3), strict=True))
-    services = EmbeddingServices(db, "nvidia" if provider_pause else None)
+    services = EmbeddingServices(db, "gemini" if provider_pause else None)
 
     def remote(request):
         if request.url.path.endswith("/entities/delete"):
@@ -1127,7 +1133,7 @@ def test_lifecycle_runs_cleanup_retries_around_embedding(harness, provider_pause
             if failures[document]:
                 failures[document] -= 1
                 return httpx.Response(503)
-        elif request.url.path == "/v1/embeddings":
+        elif request.url.path.endswith(":batchEmbedContents"):
             events.append("embed")
         return services(request)
 
@@ -1135,7 +1141,7 @@ def test_lifecycle_runs_cleanup_retries_around_embedding(harness, provider_pause
     with httpx.Client(transport=httpx.MockTransport(remote)) as http:
         result = worker.run_embedding_cycle(
             db,
-            NvidiaEmbedder(http, "stub"),
+            GeminiEmbedder(http, "stub", "https://gemini.test/v1beta"),
             ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
             batch_size=16,
             limit=None,
@@ -1163,7 +1169,7 @@ def test_lifecycle_budget_exhaustion_keeps_retired_and_pending_work(harness):
     with httpx.Client(transport=httpx.MockTransport(services)) as http:
         result = worker.run_embedding_cycle(
             db,
-            NvidiaEmbedder(http, "stub"),
+            GeminiEmbedder(http, "stub", "https://gemini.test/v1beta"),
             ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
             batch_size=16,
             limit=None,
@@ -1200,7 +1206,7 @@ def test_cycle_after_refresh_and_scoped_backfill_preserves_ready_mapping(harness
     second = admit_run(db, ("victory",))
     assert execute(harness, second.id, lambda chain, *_: FixtureProvider(chain))[0] == 0
 
-    custom = replace(CONTRACT, model="test/custom-embed", revision=2)
+    custom = replace(CONTRACT, model="custom-embed", revision=2)
     assert backfill_page(db, 10, name_terms=("fixture",), contract=custom).registered == 1
     assert db.execute("SELECT document_id FROM public.ready_product_embeddings").fetchall() == []
 
@@ -1216,7 +1222,7 @@ def test_cycle_after_refresh_and_scoped_backfill_preserves_ready_mapping(harness
     with httpx.Client(transport=httpx.MockTransport(remote)) as http:
         result = worker.run_embedding_cycle(
             db,
-            NvidiaEmbedder(http, "stub"),
+            GeminiEmbedder(http, "stub", "https://gemini.test/v1beta"),
             ZillizVectorStore(http, "https://zilliz.test", "stub", "products"),
             batch_size=16,
             limit=None,
@@ -1227,8 +1233,7 @@ def test_cycle_after_refresh_and_scoped_backfill_preserves_ready_mapping(harness
     assert result.drain.ready == 1 and result.cleanup_pending == 0
     (replacement,) = services.rows
     assert replacement not in old_ids
-    assert len(services.rows[replacement]["vector2048"]) == 2048
-    assert len(services.rows[replacement]["vector768"]) == 768
+    assert len(services.rows[replacement]["vector"]) == 768
     assert services.models[-1] == custom.model
     assert db.execute(
         "SELECT item_code, document_id FROM public.ready_product_embeddings"
