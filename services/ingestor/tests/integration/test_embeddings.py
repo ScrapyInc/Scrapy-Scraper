@@ -18,6 +18,7 @@ from ingestor.embeddings.client import GeminiEmbedder, Vectors
 from ingestor.embeddings.remote import RemoteError
 from ingestor.embeddings.text import CONTRACT, document_text
 from ingestor.embeddings.vector_store import ZillizVectorStore
+from ingestor.logging import create_logger
 from ingestor.repository import embeddings
 from ingestor.repository.admission import admit_run
 from ingestor.repository.embeddings import claim_due, enroll_pilot, reconcile
@@ -35,6 +36,19 @@ class _Capture:
 
     def flush(self):
         pass
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
 
 
 def _run_backfill(db, *args):
@@ -518,6 +532,266 @@ def test_drain_command_shares_claim_budget(migration_db, monkeypatch, concurrenc
         assert attempts == int(document_id in claimed_ids)
         assert status == ("ready" if document_id in upserts else "pending")
         assert no_token and no_expiry
+
+
+@pytest.mark.parametrize(
+    ("service", "pools"),
+    [
+        ("gemini", [(4, 100), (3, 95), (2, 90), (1, 85)]),
+        ("zilliz", [(4, 100), (3, 95), (2, 90), (1, 85)]),
+        ("gemini", [(1, 1)] * 4),
+    ],
+)
+def test_drain_steps_down_once_per_throttled_pool(migration_db, monkeypatch, service, pools):
+    db = migration_db
+    _queue_batch(db)
+    reconcile(db, "victory", {"d": "Coffee"})
+    clock = _Clock()
+    capture = _Capture()
+    claims = [[] for _ in pools]
+    connections = [[] for _ in pools]
+    barriers = [Barrier(concurrency) for concurrency, _ in pools]
+    lock = Lock()
+    attempt = 0
+
+    def connect():
+        connection = psycopg.connect(db.info.dsn, autocommit=True)
+        connection.execute("SET ROLE supermarket_ingestor")
+        with lock:
+            connections[attempt].append(connection)
+        return connection
+
+    def record_claim(connection, count, **kwargs):
+        with lock:
+            claims[attempt].append((connection, count))
+        # Give every worker a row while observing the real reservation size.
+        jobs = claim_due(connection, 1, **kwargs)
+        assert len(jobs) == 1
+        return jobs
+
+    def throttle(*_):
+        peer = barriers[attempt].wait(timeout=10)
+        retry_after = (7, 3, 0, 100)[attempt] if peer == 0 else 1
+        raise RemoteError(
+            f"{service.upper()}_UNAVAILABLE", http_status=429, retry_after=retry_after
+        )
+
+    def assert_requeued():
+        assert db.execute(
+            "SELECT bool_and(status = 'pending' AND next_attempt_at <= clock_timestamp() "
+            "AND lease_token IS NULL AND lease_expires_at IS NULL) "
+            "FROM public.product_embedding_revisions"
+        ).fetchone() == (True,)
+
+    def pause(seconds):
+        nonlocal attempt
+        assert all(connection.closed for connection in connections[attempt])
+        assert_requeued()
+        clock.sleep(seconds)
+        attempt += 1
+
+    embedder = Mock(spec=GeminiEmbedder)
+    embedder.embed_batch.side_effect = lambda passages, _: (Vectors((1.0,)),) * len(passages)
+    vector_store = Mock(spec=ZillizVectorStore)
+    if service == "gemini":
+        embedder.embed_batch.side_effect = throttle
+    else:
+        vector_store.upsert_batch.side_effect = throttle
+    monkeypatch.setattr(worker, "claim_due", record_claim)
+
+    concurrency, batch_size = pools[0]
+    result = worker.drain(
+        db,
+        embedder,
+        vector_store,
+        batch_size=batch_size,
+        concurrency=concurrency,
+        connect=connect,
+        limit=400,
+        logger=create_logger(transport=capture),
+        clock=clock.monotonic,
+        pause=pause,
+    )
+
+    assert clock.sleeps == [7, 10, 20]
+    for (concurrency, batch_size), workers, claimed in zip(pools, connections, claims, strict=True):
+        assert len(claimed) == concurrency
+        assert {connection for connection, _ in claimed} == (
+            set(workers) if concurrency > 1 else {db}
+        )
+        assert all(count == batch_size for _, count in claimed)
+        assert all(connection.closed for connection in workers)
+    backoffs = [
+        r["fields"] for r in capture.records if r["event"] == "embeddings.rate_limit_backoff"
+    ]
+    assert [record["backoff_retries"] for record in backoffs] == [1, 2, 3]
+    assert [(r["concurrency"], r["batch_size"]) for r in backoffs] == pools[1:]
+    assert [record["delay_seconds"] for record in backoffs] == clock.sleeps
+    attempts = sum(concurrency for concurrency, _ in pools)
+    assert (result.claimed, result.ready, result.retry, result.stale) == (attempts, 0, attempts, 0)
+    assert result.remote_http_status == 429
+    assert result.stopped_for == f"{service.upper()}_UNAVAILABLE"
+    vector_store.validate_schema.assert_called_once_with()
+    assert_requeued()
+    assert db.execute(
+        "SELECT count(*) FROM public.product_embedding_revisions WHERE vector_write_unresolved"
+    ).fetchone() == (4 if service == "zilliz" else 0,)
+
+
+@pytest.mark.parametrize(
+    "stop_for", [None, "cancelled_in_attempt", "cancelled_in_sleep", "deadline"]
+)
+def test_drain_keeps_successes_and_budget_across_throttling(migration_db, stop_for):
+    db = migration_db
+    _queue_batch(db)
+    clock = _Clock()
+    cancelled = Event()
+    calls = []
+
+    def embed(passages, _):
+        assert len(passages) == 1
+        calls.extend(passages)
+        if len(calls) == 2:
+            if stop_for == "cancelled_in_attempt":
+                cancelled.set()
+            raise RemoteError("GEMINI_UNAVAILABLE", http_status=429, retry_after=8)
+        return (Vectors((1.0,)),)
+
+    def pause(seconds):
+        clock.sleep(seconds)
+        if stop_for == "cancelled_in_sleep":
+            cancelled.set()
+
+    embedder = Mock(spec=GeminiEmbedder)
+    embedder.embed_batch.side_effect = embed
+    vector_store = Mock(spec=ZillizVectorStore)
+    result = worker.drain(
+        db,
+        embedder,
+        vector_store,
+        batch_size=1,
+        limit=2,
+        time_budget=2 if stop_for == "deadline" else 60,
+        cancelled=cancelled.is_set,
+        logger=create_logger(transport=_Capture()),
+        clock=clock.monotonic,
+        pause=pause,
+    )
+
+    assert (
+        sum(clock.sleeps)
+        == {
+            None: 8,
+            "cancelled_in_attempt": 0,
+            "cancelled_in_sleep": 0.25,
+            "deadline": 2,
+        }[stop_for]
+    )
+    ready = 2 if stop_for is None else 1
+    assert (result.claimed, result.ready, result.retry) == (ready + 1, ready, 1)
+    assert result.remote_http_status == (429 if stop_for else None)
+    assert len(calls) == ready + 1
+    assert calls[0] not in calls[1:]
+    assert db.execute(
+        "SELECT status, count(*) FROM public.product_embedding_revisions "
+        "WHERE lease_token IS NULL GROUP BY status ORDER BY status"
+    ).fetchall() == [("pending", 3 - ready), ("ready", ready)]
+
+
+def test_drain_stops_sibling_claims_when_an_in_flight_write_succeeds(migration_db, monkeypatch):
+    db = migration_db
+    _queue_batch(db)
+    reconcile(db, "victory", {"d": "Coffee"})
+    clock = _Clock()
+    writes_in_flight = Barrier(2)
+    throttled_claim_released = Event()
+    first_pool = []
+    saved = []
+
+    def connect():
+        return psycopg.connect(db.info.dsn, autocommit=True)
+
+    def record_claim(connection, count, **kwargs):
+        if not clock.sleeps:
+            assert not throttled_claim_released.is_set()
+            first_pool.append(connection)
+        return claim_due(connection, count, **kwargs)
+
+    finish_claim = worker.finish_claim
+
+    def release(connection, job, **kwargs):
+        released = finish_claim(connection, job, **kwargs)
+        if not clock.sleeps:
+            assert released
+            throttled_claim_released.set()
+        return released
+
+    def upsert(entries):
+        if not clock.sleeps:
+            if writes_in_flight.wait(timeout=10) == 0:
+                raise RemoteError("ZILLIZ_UNAVAILABLE", http_status=429)
+            assert throttled_claim_released.wait(timeout=10)
+        saved.extend(document_id for document_id, _, _ in entries)
+
+    def pause(seconds):
+        assert len(first_pool) == 2
+        assert all(connection.closed for connection in first_pool)
+        assert len(saved) == 1
+        clock.sleep(seconds)
+
+    embedder = Mock(spec=GeminiEmbedder)
+    embedder.embed_batch.side_effect = lambda passages, _: (Vectors((1.0,)),) * len(passages)
+    vector_store = Mock(spec=ZillizVectorStore)
+    vector_store.upsert_batch.side_effect = upsert
+    monkeypatch.setattr(worker, "claim_due", record_claim)
+    monkeypatch.setattr(worker, "finish_claim", release)
+
+    result = worker.drain(
+        db,
+        embedder,
+        vector_store,
+        batch_size=1,
+        concurrency=2,
+        connect=connect,
+        limit=3,
+        logger=create_logger(transport=_Capture()),
+        clock=clock.monotonic,
+        pause=pause,
+    )
+
+    assert clock.sleeps == [5]
+    assert len(saved) == len(set(saved)) == 3
+    assert (result.claimed, result.ready, result.retry) == (4, 3, 1)
+    assert result.stopped_for is None
+
+
+def test_drain_retries_throttled_zilliz_schema(migration_db):
+    db = migration_db
+    _queue_batch(db)
+    clock = _Clock()
+    embedder = Mock(spec=GeminiEmbedder)
+    embedder.embed_batch.side_effect = lambda passages, _: (Vectors((1.0,)),) * len(passages)
+    vector_store = Mock(spec=ZillizVectorStore)
+    vector_store.validate_schema.side_effect = [
+        RemoteError("ZILLIZ_UNAVAILABLE", http_status=429),
+        None,
+    ]
+
+    result = worker.drain(
+        db,
+        embedder,
+        vector_store,
+        batch_size=3,
+        limit=3,
+        logger=create_logger(transport=_Capture()),
+        clock=clock.monotonic,
+        pause=clock.sleep,
+    )
+
+    assert clock.sleeps == [5]
+    assert vector_store.validate_schema.call_count == 2
+    assert (result.claimed, result.ready, result.retry) == (6, 3, 3)
+    assert result.stopped_for is None
 
 
 @pytest.mark.parametrize("fail_after_upsert", [False, True])

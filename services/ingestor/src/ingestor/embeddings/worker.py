@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from random import uniform
 from threading import Condition, Event, Lock
-from time import monotonic
+from time import monotonic, sleep
 
 import httpx
 import psycopg
@@ -17,6 +17,7 @@ from ..config import (
     load_embedding_service_settings,
     load_embedding_settings,
 )
+from ..logging import create_logger
 from ..logging.types import Logger
 from ..repository.embeddings import (
     ClaimedEmbedding,
@@ -38,6 +39,7 @@ from .vector_store import ZillizVectorStore
 DEFAULT_DRAIN_LIMIT = 128
 DEFAULT_DRAIN_SECONDS = 60
 MAX_DRAIN_SECONDS = 10_200
+TOTAL_BACKOFF_ALLOWED = 3
 _CLEANUP_PAGE_SIZE = 128
 
 
@@ -52,6 +54,12 @@ class DrainResult:
     stopped_for: str | None = None
     remote_http_status: int | None = None
     remote_transport_error: str | None = None
+
+
+@dataclass(slots=True)
+class _WorkerResult(DrainResult):
+    remote_error: RemoteError | None = None
+    released: int = 0
 
 
 class _DrainBudgetReached(Exception):
@@ -98,23 +106,28 @@ def cleanup_retired_vector(
         return delete_retired_revision(connection, document_id)
 
 
-def _schema_check(vector_store: ZillizVectorStore) -> Callable[[], RemoteError | None]:
-    lock = Lock()
-    checked = False
-    error = None
+class _SchemaCheck:
+    def __init__(self, vector_store: ZillizVectorStore):
+        self._vector_store = vector_store
+        self._lock = Lock()
+        self._checked = False
+        self._error: RemoteError | None = None
 
-    def check() -> RemoteError | None:
-        nonlocal checked, error
-        with lock:
-            if not checked:
+    def __call__(self) -> RemoteError | None:
+        with self._lock:
+            if not self._checked:
                 try:
-                    vector_store.validate_schema()
+                    self._vector_store.validate_schema()
                 except RemoteError as failure:
-                    error = failure
-                checked = True
-            return error
+                    self._error = failure
+                self._checked = True
+            return self._error
 
-    return check
+    def retry_throttled(self) -> None:
+        with self._lock:
+            if self._error is not None and self._error.http_status == 429:
+                self._checked = False
+                self._error = None
 
 
 def drain(
@@ -130,25 +143,35 @@ def drain(
     concurrency: int = 1,
     connect: Callable[[], psycopg.Connection] | None = None,
     check_schema: Callable[[], RemoteError | None] | None = None,
+    logger: Logger | None = None,
+    clock: Callable[[], float] | None = None,
+    pause: Callable[[float], None] | None = None,
 ) -> DrainResult:
-    """Drain due rows using a shared limit and a separate connection per parallel worker."""
-    deadline = monotonic() + time_budget
+    """Drain due rows under one budget, stepping down after upstream throttling."""
+    clock = clock or monotonic
+    pause = pause or sleep
+    deadline = clock() + time_budget
     stopped = Event()
+    interrupted = Event()
     claims = Condition()
     remaining = max(0, limit) if limit is not None else 0
     active_claims = 0
-    validate = check_schema or _schema_check(vector_store)
+    validate = check_schema or _SchemaCheck(vector_store)
+
+    def budget_reached() -> bool:
+        if cancelled is not None and cancelled():
+            interrupted.set()
+        return interrupted.is_set() or clock() >= deadline
 
     def check_budget() -> None:
-        if stopped.is_set() or monotonic() >= deadline or (cancelled is not None and cancelled()):
-            stopped.set()
+        if budget_reached() or stopped.is_set():
             raise _DrainBudgetReached
 
-    def claim(connection: psycopg.Connection) -> tuple[ClaimedEmbedding, ...]:
+    def claim(connection: psycopg.Connection, claim_size: int) -> tuple[ClaimedEmbedding, ...]:
         nonlocal active_claims, remaining
         with claims:
             check_budget()
-            reserved = batch_size if limit is None else min(batch_size, remaining)
+            reserved = claim_size if limit is None else min(claim_size, remaining)
             if not reserved:
                 return ()
             if limit is not None:
@@ -167,45 +190,100 @@ def drain(
                     claims.notify_all()
 
     def stop_claiming() -> None:
-        stopped.set()
         # A claim already in flight must finish before any worker makes its rows due again.
         with claims:
+            stopped.set()
             claims.wait_for(lambda: active_claims == 0)
 
-    def work(connection: psycopg.Connection) -> DrainResult:
-        return _drain_worker(
-            connection, embedder, vector_store, claim, check_budget, validate, stop_claiming
+    def run_pool(pool_size: int, claim_size: int) -> list[_WorkerResult]:
+        def work(connection: psycopg.Connection) -> _WorkerResult:
+            return _drain_worker(
+                connection,
+                embedder,
+                vector_store,
+                lambda connection: claim(connection, claim_size),
+                check_budget,
+                validate,
+                stop_claiming,
+            )
+
+        if pool_size == 1:
+            return [work(connection)]
+        if connect is None:
+            raise ValueError("Parallel embedding drains require a connection factory")
+
+        def connected_worker() -> _WorkerResult:
+            with connect() as connection:
+                return work(connection)
+
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            try:
+                futures = [pool.submit(connected_worker) for _ in range(pool_size)]
+                return [future.result() for future in as_completed(futures)]
+            except BaseException:
+                stop_claiming()
+                raise
+
+    result = DrainResult()
+    backoff_retries = 0
+    pool_size, claim_size = concurrency, batch_size
+    while True:
+        results = run_pool(pool_size, claim_size)
+        for worker in results:
+            result.claimed += worker.claimed
+            result.ready += worker.ready
+            result.retry += worker.retry
+            result.failed += worker.failed
+            result.stale += worker.stale
+            result.contract_mismatches += worker.contract_mismatches
+        errors = [worker.remote_error for worker in results if worker.remote_error is not None]
+        if not errors:
+            return result
+
+        error = max(
+            (error for error in errors if error.http_status == 429),
+            key=lambda error: error.retry_after,
+            default=errors[0],
         )
+        if error.http_status != 429:
+            break
+        backoff_retries += 1
+        if backoff_retries > TOTAL_BACKOFF_ALLOWED or budget_reached():
+            break
 
-    if concurrency == 1:
-        return work(connection)
-    if connect is None:
-        raise ValueError("Parallel embedding drains require a connection factory")
+        if limit is not None:
+            # Released rows can be retried within the original budget. Completed work stays charged.
+            remaining += sum(worker.released for worker in results)
+        pool_size = max(1, concurrency - backoff_retries)
+        claim_size = max(1, batch_size - backoff_retries * 5)
+        now = clock()
+        delay = min(deadline - now, max(error.retry_after, 5 * 2 ** (backoff_retries - 1)))
+        if delay <= 0:
+            break
+        if logger is None:
+            logger = create_logger()
+        logger.warn(
+            "embeddings.rate_limit_backoff",
+            "Embedding drain is stepping down after throttling",
+            backoff_retries=backoff_retries,
+            concurrency=pool_size,
+            batch_size=claim_size,
+            delay_seconds=delay,
+            error_code=str(error),
+        )
+        wake_at = now + delay
+        while not budget_reached() and (delay := wake_at - clock()) > 0:
+            pause(delay if cancelled is None else min(delay, 0.25))
+        if budget_reached():
+            break
+        if isinstance(validate, _SchemaCheck):
+            validate.retry_throttled()
+        stopped.clear()
 
-    def connected_worker() -> DrainResult:
-        with connect() as connection:
-            return work(connection)
-
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        try:
-            futures = [pool.submit(connected_worker) for _ in range(concurrency)]
-            results = [future.result() for future in as_completed(futures)]
-        except BaseException:
-            stopped.set()
-            raise
-
-    remote_failure = next((result for result in results if result.stopped_for), DrainResult())
-    return DrainResult(
-        claimed=sum(result.claimed for result in results),
-        ready=sum(result.ready for result in results),
-        retry=sum(result.retry for result in results),
-        failed=sum(result.failed for result in results),
-        stale=sum(result.stale for result in results),
-        contract_mismatches=sum(result.contract_mismatches for result in results),
-        stopped_for=remote_failure.stopped_for,
-        remote_http_status=remote_failure.remote_http_status,
-        remote_transport_error=remote_failure.remote_transport_error,
-    )
+    result.stopped_for = str(error)
+    result.remote_http_status = error.http_status
+    result.remote_transport_error = error.transport_error
+    return result
 
 
 def _drain_worker(
@@ -216,16 +294,18 @@ def _drain_worker(
     check_budget: Callable[[], None],
     check_schema: Callable[[], RemoteError | None],
     stop_claiming: Callable[[], None],
-) -> DrainResult:
-    result = DrainResult()
+) -> _WorkerResult:
+    result = _WorkerResult()
 
-    def finish(job: ClaimedEmbedding, status: str, delay: float = 0) -> None:
+    def finish(job: ClaimedEmbedding, status: str, delay: float = 0) -> bool:
         if not finish_claim(connection, job, status=status, delay_seconds=delay):
             result.stale += 1
-        elif status == "failed":
+            return False
+        if status == "failed":
             result.failed += 1
         else:
             result.retry += 1
+        return True
 
     def save_vectors(
         jobs: Sequence[ClaimedEmbedding],
@@ -243,6 +323,7 @@ def _drain_worker(
                     del outstanding[job.document_id]
 
             locked_jobs = [job for job, _ in locked]
+            check_budget()
             prior_unresolved = begin_vector_writes(connection, locked_jobs)
             if prior_unresolved:
                 vector_store.upsert_batch(
@@ -260,13 +341,14 @@ def _drain_worker(
             for job in locked_jobs:
                 del outstanding[job.document_id]
 
-    def stop_for_remote_error(error: RemoteError, outstanding: Iterable[ClaimedEmbedding]) -> None:
+    def release(outstanding: Iterable[ClaimedEmbedding], error: RemoteError | None = None) -> None:
         stop_claiming()
         for job in outstanding:
-            finish(job, "pending", _retry_delay(job, error))
-        result.stopped_for = str(error)
-        result.remote_http_status = error.http_status
-        result.remote_transport_error = error.transport_error
+            if error is None or error.http_status == 429:
+                result.released += finish(job, "pending")
+            else:
+                finish(job, "pending", _retry_delay(job, error))
+        result.remote_error = error
 
     while True:
         outstanding: dict[int, ClaimedEmbedding] = {}
@@ -286,7 +368,7 @@ def _drain_worker(
                 else:
                     groups[job.contract].append(job)
             if groups and (error := check_schema()) is not None:
-                stop_for_remote_error(error, outstanding.values())
+                release(outstanding.values(), error)
                 break
             for group in groups.values():
                 for embedded_jobs, vectors in _embed(embedder, group, check_budget):
@@ -298,12 +380,10 @@ def _drain_worker(
                     else:
                         save_vectors(embedded_jobs, vectors, outstanding)
         except _DrainBudgetReached:
-            stop_claiming()
-            for job in outstanding.values():
-                finish(job, "pending")
+            release(outstanding.values())
             break
         except RemoteError as error:
-            stop_for_remote_error(error, outstanding.values())
+            release(outstanding.values(), error)
             break
 
     return result
@@ -344,13 +424,14 @@ def run_embedding_cycle(
     cancelled: Callable[[], bool] | None = None,
     concurrency: int = 1,
     connect: Callable[[], psycopg.Connection] | None = None,
+    logger: Logger | None = None,
 ) -> EmbeddingCycle:
     start = monotonic()
     initial_deadline = start + time_budget * 0.25
     pre_embedding_deadline = start + time_budget * 0.375
     embedding_deadline = start + time_budget * 0.875
     deadline = start + time_budget
-    check_schema = _schema_check(vector_store)
+    check_schema = _SchemaCheck(vector_store)
 
     def has_time(until: float) -> bool:
         return monotonic() < until and not (cancelled and cancelled())
@@ -393,6 +474,7 @@ def run_embedding_cycle(
         concurrency=concurrency,
         connect=connect,
         check_schema=check_schema,
+        logger=logger,
     )
     after, _ = cleanup(last_retries, deadline)
     pending, unresolved = retired_vector_counts(connection)
@@ -435,6 +517,7 @@ def run_embedding_drain(
                 cancelled=cancelled,
                 concurrency=embedding.concurrency,
                 connect=connect,
+                logger=logger,
             )
     except KeyboardInterrupt:
         logger.warn("embeddings.drain_cancelled", "Embedding drain cancelled")
