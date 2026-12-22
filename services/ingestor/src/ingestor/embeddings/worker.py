@@ -150,13 +150,31 @@ def drain(
     """Drain due rows under one budget, stepping down after upstream throttling."""
     clock = clock or monotonic
     pause = pause or sleep
-    deadline = clock() + time_budget
+    started = clock()
+    deadline = started + time_budget
     stopped = Event()
     interrupted = Event()
     claims = Condition()
+    progress_lock = Lock()
+    progress_ready = 0
     remaining = max(0, limit) if limit is not None else 0
     active_claims = 0
     validate = check_schema or _SchemaCheck(vector_store)
+
+    def on_batch(ready: int) -> None:
+        nonlocal progress_ready
+        if logger is None or ready <= 0:
+            return
+        with progress_lock:
+            progress_ready += ready
+            total = progress_ready
+        logger.info(
+            "embeddings.drain_progress",
+            "Embedding batch saved",
+            batch_ready=ready,
+            ready_count=total,
+            elapsed_seconds=round(clock() - started, 1),
+        )
 
     def budget_reached() -> bool:
         if cancelled is not None and cancelled():
@@ -205,6 +223,7 @@ def drain(
                 check_budget,
                 validate,
                 stop_claiming,
+                on_batch=on_batch,
             )
 
         if pool_size == 1:
@@ -294,6 +313,8 @@ def _drain_worker(
     check_budget: Callable[[], None],
     check_schema: Callable[[], RemoteError | None],
     stop_claiming: Callable[[], None],
+    *,
+    on_batch: Callable[[int], None] | None = None,
 ) -> _WorkerResult:
     result = _WorkerResult()
 
@@ -336,6 +357,8 @@ def _drain_worker(
                 ready, stale = finish_vector_writes(connection, locked_jobs, prior_unresolved)
                 result.ready += ready
                 result.stale += stale
+                if on_batch is not None and ready > 0:
+                    on_batch(ready)
             else:
                 result.stale += len(locked_jobs)
             for job in locked_jobs:
@@ -498,7 +521,10 @@ def run_embedding_drain(
         logger.error("embeddings.configuration_invalid", str(error))
         return 2
     try:
-        with connect() as connection, httpx.Client(timeout=10, trust_env=False) as http:
+        with (
+            connect() as connection,
+            httpx.Client(timeout=httpx.Timeout(10, read=60, write=60), trust_env=False) as http,
+        ):
             cycle = run_embedding_cycle(
                 connection,
                 GeminiEmbedder(
@@ -557,6 +583,8 @@ def run_embedding_drain(
         retired_pending_count=cycle.cleanup_pending,
         unresolved_write_count=cycle.unresolved_writes,
         error_code=result.stopped_for,
+        remote_http_status=result.remote_http_status,
+        remote_transport_error=result.remote_transport_error,
     )
     if cancelled is not None and cancelled():
         return 130
