@@ -53,28 +53,50 @@ Source: https://supabase.com/docs/guides/database/connecting-to-postgres
 
 ## Embedding services
 
-Catalog publication registers embedding work in PostgreSQL. A drain requires
-the existing Zilliz collection and credentials for NVIDIA NIM and Zilliz
-Cloud. Set these variables through the scraper environment bootstrap or through
-the launching process. The examples below use placeholders.
+Catalog publication registers embedding work in PostgreSQL using the Gemini
+embedding contract. A drain and the pilot or name-term embedding modes require
+the existing Zilliz collection, a Gemini API key, and Zilliz Cloud credentials.
+Set these variables through the scraper environment bootstrap or through the
+launching process. The examples below use empty secret placeholders; keep real
+credentials out of committed files.
 
 | Variable | Value |
 |---|---|
-| NVIDIA_NIM_KEY | NVIDIA NIM API key |
-| EMBEDDING_BATCH_SIZE | Positive input count per call. Default 16 |
-| EMBEDDING_MODEL | Model assigned by explicit backfill. Default `nvidia/nemotron-3.5-embed-8b` |
+| EMBEDDING_API_KEY | Gemini API key; required for drain, pilot, and filtered embedding modes |
+| EMBEDDING_BASE_URL | HTTPS base URL without credentials, query, or fragment. Default `https://generativelanguage.googleapis.com/v1beta` |
+| EMBEDDING_MODEL | Model identifier. Default `gemini-embedding-2` |
+| EMBEDDING_DIMENSIONS | Vector dimension from 128 through 3072. Default `768` |
+| EMBEDDING_BATCH_SIZE | Positive input count per call, maximum 100. Default `100` |
+| EMBEDDING_CONCURRENCY | Parallel drain workers from 1 through 8. Default `1`; use 4 only for the documented one-time rebuild drain |
+| EMBEDDING_REVISION | Positive integer used to request re-embedding on explicit backfill. Default `1` |
 | EMBEDDING_PRODUCT_FIELDS | Ordered embedding fields. Default `item_name,manufacture_name,manufacture_item_description,quantity,unit_qty` |
-| EMBEDDING_REVISION | Positive integer used to request re-embedding on explicit backfill. Default 1 |
-| EMBEDDING_BACKFILL_NAME_TERMS | Comma-separated whole name tokens. A blank value selects the entire catalog |
+| EMBEDDING_BACKFILL_NAME_TERMS | Comma-separated whole name tokens for filtered enrollment. A blank value selects the entire catalog |
 | ZILLIZ_URI | HTTPS cluster endpoint such as https://cluster.example.invalid |
 | ZILLIZ_TOKEN | Zilliz API key or username and password joined by a colon |
 | ZILLIZ_COLLECTION | Existing collection name such as products |
 
-The adapter uses the pinned HTTP client already installed by the ingestor.
-It checks explicit INT64 IDs, the scalar country field, and both vector fields
-and their AUTOINDEX/COSINE indexes before upserting or deleting. The cluster credential needs collection
-and index description privileges and permission to upsert, delete, and get
-entities. See
+Empty local placeholders:
+
+```dotenv
+EMBEDDING_API_KEY=
+ZILLIZ_URI=https://cluster.example.invalid
+ZILLIZ_TOKEN=
+ZILLIZ_COLLECTION=products
+```
+
+GitHub Actions reads `EMBEDDING_API_KEY` from the repository secret of the same
+name and reads non-secret overrides from repository variables. The workflow
+defaults are `gemini-embedding-2`, 768 dimensions, the base URL above, revision
+1, the five product fields above, batch size 100, and concurrency 1.
+
+The adapter uses the pinned HTTP client already installed by the ingestor. It
+checks explicit INT64 `primary_key`, the scalar `country_code` field, the single
+FloatVector field named `vector`, and its one AUTOINDEX/COSINE index with the
+configured dimension before upserting or deleting. The collection is a
+single-vector schema; recreate it manually before enrollment as described in the
+[operator runbook](operations.md#product-embedding-enrollment-and-drain). The
+cluster credential needs collection and index description privileges and
+permission to upsert, delete, and get entities. See
 [the database guide](database.md#product-embedding-work) for the ID allocation.
 
 ## Market identities
