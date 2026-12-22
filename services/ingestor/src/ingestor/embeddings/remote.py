@@ -37,9 +37,28 @@ def retry_after_seconds(value: str) -> float:
         return 0
 
 
-def post_json(client: httpx.Client, url: str, token: str, payload: dict, service: str) -> dict:
+def _body_excerpt(response: httpx.Response) -> str:
     try:
-        response = client.post(url, headers={"Authorization": f"Bearer {token}"}, json=payload)
+        return response.content[:8192].decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+def _has_api_key_invalid(response: httpx.Response) -> bool:
+    # Google reports a rejected key as HTTP 400 with reason API_KEY_INVALID.
+    # Only the reason marker is inspected; the body itself is never propagated.
+    return "API_KEY_INVALID" in _body_excerpt(response)
+
+
+def _post(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    payload: dict,
+    service: str,
+) -> dict:
+    try:
+        response = client.post(url, headers=headers, json=payload)
     except httpx.HTTPError as error:
         raise RemoteError(f"{service}_UNAVAILABLE", transport_error=type(error).__name__) from None
 
@@ -47,12 +66,14 @@ def post_json(client: httpx.Client, url: str, token: str, payload: dict, service
     if status >= 500 or status in (408, 425, 429):
         delay = retry_after_seconds(response.headers.get("Retry-After", ""))
         raise RemoteError(f"{service}_UNAVAILABLE", retry_after=delay, http_status=status)
-    if status in (401, 403):
-        raise RemoteError(f"{service}_AUTH", kind="pause")
+    if status in (401, 403) or (status == 400 and _has_api_key_invalid(response)):
+        raise RemoteError(f"{service}_AUTH", kind="pause", http_status=status)
+    if status == 404:
+        raise RemoteError(f"{service}_NOT_FOUND", kind="pause", http_status=status)
     if status in (400, 413, 422):
-        raise RemoteError(f"{service}_INPUT", kind="input")
+        raise RemoteError(f"{service}_INPUT", kind="input", http_status=status)
     if not response.is_success:
-        raise RemoteError(f"{service}_HTTP_STATUS", kind="pause")
+        raise RemoteError(f"{service}_HTTP_STATUS", kind="pause", http_status=status)
 
     try:
         data = response.json()
@@ -61,3 +82,13 @@ def post_json(client: httpx.Client, url: str, token: str, payload: dict, service
     if not isinstance(data, dict):
         raise RemoteError(f"{service}_RESPONSE_INVALID")
     return data
+
+
+def post_json(client: httpx.Client, url: str, token: str, payload: dict, service: str) -> dict:
+    return _post(client, url, {"Authorization": f"Bearer {token}"}, payload, service)
+
+
+def post_json_api_key(
+    client: httpx.Client, url: str, api_key: str, payload: dict, service: str
+) -> dict:
+    return _post(client, url, {"x-goog-api-key": api_key}, payload, service)
