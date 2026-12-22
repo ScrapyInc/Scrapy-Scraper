@@ -81,6 +81,24 @@ def test_secrets_and_source_content_never_reach_injected_transport():
     assert "RuntimeError" in output
 
 
+def test_exception_details_are_logged_with_credentials_scrubbed():
+    class PgError(RuntimeError):
+        sqlstate = "53300"
+
+    transport = CaptureTransport()
+    logger = create_logger(transport=transport)
+    logger.error(
+        "embeddings.drain_failed",
+        "Embedding drain stopped",
+        error=PgError("FATAL: max clients reached on postgresql://u:pw-secret@db.test/app"),
+    )
+    err = transport.records[0]["fields"]["error"]
+    assert err["type"] == "PgError"
+    assert err["sqlstate"] == "53300"
+    assert "FATAL: max clients reached" in err["message"]
+    assert "pw-secret" not in err["message"]
+
+
 def test_delivery_failure_does_not_escape_to_application():
     class BrokenTransport:
         def write(self, record):

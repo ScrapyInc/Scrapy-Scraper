@@ -35,8 +35,14 @@ def _safe(value: object, depth: int = 0) -> object:
     if depth >= 4:
         return "[TRUNCATED]"
     if isinstance(value, BaseException):
-        # Exception text/tracebacks can contain unlabelled credentials and raw XML.
-        return {"type": type(value).__name__, "message": "[REDACTED]"}
+        details: dict[str, object] = {
+            "type": type(value).__name__,
+            "message": _text(str(value)),
+        }
+        sqlstate = getattr(value, "sqlstate", None)
+        if isinstance(sqlstate, str) and sqlstate:
+            details["sqlstate"] = sqlstate
+        return details
     if isinstance(value, str):
         return _text(value)
     if value is None or type(value) in (bool, int):
