@@ -126,7 +126,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     pilot.add_argument("--chains", type=_chains)
     embeddings = commands.add_parser(
-        "embeddings-drain", help="Clean retired vectors and resume due embedding work"
+        "embeddings-drain", help="Clean retired vectors and embed due products with Gemini"
     )
     drain_limit = embeddings.add_mutually_exclusive_group()
     drain_limit.add_argument("--limit", type=_embedding_limit, default=DEFAULT_DRAIN_LIMIT)

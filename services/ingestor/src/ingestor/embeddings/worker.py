@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from random import uniform
 from time import monotonic
@@ -9,21 +10,25 @@ from time import monotonic
 import httpx
 import psycopg
 
-from ..config import ConfigurationError, load_embedding_service_settings
+from ..config import (
+    ConfigurationError,
+    load_embedding_service_settings,
+    load_embedding_settings,
+)
 from ..logging.types import Logger
 from ..repository.embeddings import (
     ClaimedEmbedding,
-    begin_vector_write,
+    begin_vector_writes,
     claim_due,
-    confirm_vector_write,
     delete_retired_revision,
     finish_claim,
+    finish_vector_writes,
     lock_vector_document,
     retired_document_page,
     retired_vector_counts,
     revision_is_deletable,
 )
-from .client import NvidiaEmbedder, Vectors
+from .client import GeminiEmbedder, Vectors
 from .remote import RemoteError
 from .text import EmbeddingContract, fingerprint
 from .vector_store import ZillizVectorStore
@@ -52,8 +57,8 @@ class _DrainBudgetReached(Exception):
 
 
 def _embed(
-    embedder: NvidiaEmbedder, jobs: Sequence[ClaimedEmbedding], check_budget: Callable[[], None]
-) -> Iterator[tuple[ClaimedEmbedding, Vectors | None]]:
+    embedder: GeminiEmbedder, jobs: Sequence[ClaimedEmbedding], check_budget: Callable[[], None]
+) -> Iterator[tuple[Sequence[ClaimedEmbedding], Sequence[Vectors] | None]]:
     check_budget()
     try:
         vectors = embedder.embed_batch([job.passage for job in jobs], jobs[0].contract)
@@ -61,13 +66,13 @@ def _embed(
         if error.kind != "input":
             raise
         if len(jobs) == 1:
-            yield jobs[0], None
+            yield jobs, None
             return
         middle = len(jobs) // 2
         yield from _embed(embedder, jobs[:middle], check_budget)
         yield from _embed(embedder, jobs[middle:], check_budget)
     else:
-        yield from zip(jobs, vectors, strict=True)
+        yield jobs, vectors
 
 
 def _retry_delay(job: ClaimedEmbedding, error: RemoteError) -> float:
@@ -93,7 +98,7 @@ def cleanup_retired_vector(
 
 def drain(
     connection: psycopg.Connection,
-    embedder: NvidiaEmbedder,
+    embedder: GeminiEmbedder,
     vector_store: ZillizVectorStore,
     *,
     batch_size: int,
@@ -113,27 +118,43 @@ def drain(
     def finish(job: ClaimedEmbedding, status: str, delay: float = 0) -> None:
         if not finish_claim(connection, job, status=status, delay_seconds=delay):
             result.stale += 1
-        elif status == "ready":
-            result.ready += 1
         elif status == "failed":
             result.failed += 1
         else:
             result.retry += 1
 
-    def save_vector(job: ClaimedEmbedding, vectors: Vectors) -> None:
-        with lock_vector_document(connection, job.document_id) as acquired:
-            if not acquired:
-                finish(job, "pending", delay=1)
-                return
-            unresolved = begin_vector_write(connection, job)
-            if unresolved is None:
-                result.stale += 1
-                return
-            vector_store.upsert(job.document_id, vectors, country_code=job.country_code)
-            # A successful retry cannot settle an earlier unknown write.
-            if not unresolved:
-                confirm_vector_write(connection, job.document_id)
-            finish(job, "ready")
+    def save_vectors(
+        jobs: Sequence[ClaimedEmbedding],
+        vectors: Sequence[Vectors],
+        outstanding: dict[int, ClaimedEmbedding],
+    ) -> None:
+        pairs = sorted(zip(jobs, vectors, strict=True), key=lambda pair: pair[0].document_id)
+        with ExitStack() as locks:
+            locked = []
+            for job, vector in pairs:
+                if locks.enter_context(lock_vector_document(connection, job.document_id)):
+                    locked.append((job, vector))
+                else:
+                    finish(job, "pending", delay=1)
+                    del outstanding[job.document_id]
+
+            locked_jobs = [job for job, _ in locked]
+            prior_unresolved = begin_vector_writes(connection, locked_jobs)
+            if prior_unresolved:
+                vector_store.upsert_batch(
+                    [
+                        (job.document_id, job.country_code, vector.values)
+                        for job, vector in locked
+                        if job.document_id in prior_unresolved
+                    ]
+                )
+                ready, stale = finish_vector_writes(connection, locked_jobs, prior_unresolved)
+                result.ready += ready
+                result.stale += stale
+            else:
+                result.stale += len(locked_jobs)
+            for job in locked_jobs:
+                del outstanding[job.document_id]
 
     while limit is None or result.claimed < limit:
         outstanding: dict[int, ClaimedEmbedding] = {}
@@ -160,13 +181,14 @@ def drain(
                 vector_store.validate_schema()
                 validated = True
             for group in groups.values():
-                for job, vectors in _embed(embedder, group, check_budget):
+                for embedded_jobs, vectors in _embed(embedder, group, check_budget):
                     check_budget()
                     if vectors is None:
+                        (job,) = embedded_jobs
                         finish(job, "failed")
+                        del outstanding[job.document_id]
                     else:
-                        save_vector(job, vectors)
-                    del outstanding[job.document_id]
+                        save_vectors(embedded_jobs, vectors, outstanding)
         except _DrainBudgetReached:
             for job in outstanding.values():
                 finish(job, "pending")
@@ -208,7 +230,7 @@ def _retired_documents(connection: psycopg.Connection) -> Iterator[int]:
 
 def run_embedding_cycle(
     connection: psycopg.Connection,
-    embedder: NvidiaEmbedder,
+    embedder: GeminiEmbedder,
     vector_store: ZillizVectorStore,
     *,
     batch_size: int,
@@ -283,6 +305,7 @@ def run_embedding_drain(
 ) -> int:
     try:
         settings = load_embedding_service_settings(env)
+        dimensions = load_embedding_settings(env).contract.dimensions
     except ConfigurationError as error:
         logger.error("embeddings.configuration_invalid", str(error))
         return 2
@@ -290,9 +313,15 @@ def run_embedding_drain(
         with connect() as connection, httpx.Client(timeout=10, trust_env=False) as http:
             cycle = run_embedding_cycle(
                 connection,
-                NvidiaEmbedder(http, settings.nvidia_api_key, batch_size),
+                GeminiEmbedder(
+                    http, settings.embedding_api_key, settings.embedding_base_url, batch_size
+                ),
                 ZillizVectorStore(
-                    http, settings.zilliz_uri, settings.zilliz_token, settings.zilliz_collection
+                    http,
+                    settings.zilliz_uri,
+                    settings.zilliz_token,
+                    settings.zilliz_collection,
+                    dimensions=dimensions,
                 ),
                 batch_size=batch_size,
                 limit=limit,

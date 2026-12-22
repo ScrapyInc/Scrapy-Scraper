@@ -1,11 +1,21 @@
+import json
 from contextlib import closing
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
+import httpx
 import psycopg
 import pytest
 from psycopg.errors import InsufficientPrivilege
 
 from ingestor.cli import main
+from ingestor.embeddings import worker
+from ingestor.embeddings.client import GeminiEmbedder, Vectors
+from ingestor.embeddings.remote import RemoteError
+from ingestor.embeddings.text import CONTRACT, document_text
+from ingestor.embeddings.vector_store import ZillizVectorStore
 from ingestor.repository import embeddings
 from ingestor.repository.admission import admit_run
 from ingestor.repository.embeddings import claim_due, enroll_pilot, reconcile
@@ -245,6 +255,222 @@ def test_finish_vector_writes_preserves_prior_markers_and_only_finishes_live_suc
         "fresh": ("ready", False, None, None),
         "ambiguous": ("ready", True, None, None),
     }
+
+
+def _queue_batch(db, contract=CONTRACT):
+    apply_migrations(db, load_migrations(ROOT))
+    reconcile(db, "victory", {"a": "Milk", "b": "Bread", "c": "Eggs"}, contract=contract)
+    return dict(
+        db.execute(
+            "SELECT document_id, passage FROM public.product_embedding_revisions "
+            "ORDER BY document_id"
+        )
+    )
+
+
+def _write_states(db):
+    return db.execute(
+        "SELECT status, vector_write_unresolved, lease_token IS NULL "
+        "FROM public.product_embedding_revisions ORDER BY document_id"
+    ).fetchall()
+
+
+def _assert_batch_unlocked(db, document_ids):
+    for document_id in document_ids:
+        with embeddings.lock_vector_document(db, document_id) as acquired:
+            assert acquired
+
+
+def test_drain_command_upserts_one_sorted_batch(migration_db, monkeypatch):
+    db = migration_db
+    contract = replace(CONTRACT, dimensions=128)
+    passages = _queue_batch(db, contract)
+    rendered = {document_text(passage, contract): i for i, passage in enumerate(passages.values())}
+    vectors = {
+        i: [float(index == i) for index in range(contract.dimensions)] for i in rendered.values()
+    }
+    upserts = []
+
+    def respond(request):
+        path = request.url.path
+        payload = json.loads(request.content)
+        if request.url.host == "gemini.test":
+            assert path == f"/custom/v1beta/models/{contract.model}:batchEmbedContents"
+            assert request.headers["x-goog-api-key"] == "gemini-stub"
+            batch = payload["requests"]
+            assert len(batch) == len(passages)
+            assert all(entry["outputDimensionality"] == contract.dimensions for entry in batch)
+            return httpx.Response(
+                200,
+                json={
+                    "embeddings": [
+                        {"values": vectors[rendered[entry["content"]["parts"][0]["text"]]]}
+                        for entry in batch
+                    ]
+                },
+            )
+        assert request.url.host == "zilliz.test"
+        if path.endswith("/collections/describe"):
+            data = {
+                "autoId": False,
+                "fields": [
+                    {"name": "primary_key", "type": "Int64", "primaryKey": True, "autoId": False},
+                    {"name": "country_code", "type": "VarChar", "params": {"max_length": 2}},
+                    {
+                        "name": "vector",
+                        "type": "FloatVector",
+                        "params": [{"key": "dim", "value": contract.dimensions}],
+                    },
+                ],
+                "indexes": [{"fieldName": "vector", "indexName": "vector_idx"}],
+            }
+        elif path.endswith("/indexes/describe"):
+            data = [{"fieldName": "vector", "indexType": "AUTOINDEX", "metricType": "COSINE"}]
+        else:
+            assert path.endswith("/entities/upsert")
+            assert _write_states(db) == [("pending", True, False)] * len(passages)
+            for document_id in passages:
+                with embeddings.lock_vector_document(db, document_id) as acquired:
+                    assert not acquired
+            rows = payload["data"]
+            upserts.append(rows)
+            data = {"upsertCount": len(rows), "upsertIds": [row["primary_key"] for row in rows]}
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    def connect():
+        connection = psycopg.connect(db.info.dsn, autocommit=True)
+        connection.execute("SET ROLE supermarket_ingestor")
+        return connection
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(worker.httpx, "Client", lambda **kwargs: client)
+    monkeypatch.setattr(
+        worker, "claim_due", lambda *args, **kwargs: claim_due(*args, **kwargs)[::-1]
+    )
+    begin = Mock(wraps=worker.begin_vector_writes)
+    finish = Mock(wraps=worker.finish_vector_writes)
+    monkeypatch.setattr(worker, "begin_vector_writes", begin)
+    monkeypatch.setattr(worker, "finish_vector_writes", finish)
+
+    assert (
+        main(
+            ["embeddings-drain"],
+            env={
+                "DATABASE_URL": "postgresql://worker@db.test/catalog",
+                "EMBEDDING_API_KEY": "gemini-stub",
+                "EMBEDDING_BASE_URL": "https://gemini.test/custom/v1beta",
+                "EMBEDDING_DIMENSIONS": str(contract.dimensions),
+                "ZILLIZ_URI": "https://zilliz.test",
+                "ZILLIZ_TOKEN": "zilliz-stub",
+                "ZILLIZ_COLLECTION": "products",
+            },
+            connection_factory=connect,
+            transport=_Capture(),
+        )
+        == 0
+    )
+    assert upserts == [
+        [
+            {"primary_key": document_id, "country_code": "IL", "vector": vectors[i]}
+            for i, document_id in enumerate(passages)
+        ]
+    ]
+    begin.assert_called_once()
+    finish.assert_called_once()
+    for fence in (begin, finish):
+        assert [job.document_id for job in fence.call_args.args[1]] == list(passages)
+    assert _write_states(db) == [("ready", False, True)] * len(passages)
+
+
+@pytest.mark.parametrize("fail_after_upsert", [False, True])
+def test_drain_recovers_unfinished_batch(migration_db, monkeypatch, fail_after_upsert):
+    db = migration_db
+    passages = _queue_batch(db)
+    embedder = Mock(spec=GeminiEmbedder)
+    embedder.embed_batch.return_value = (Vectors((1.0,)),) * len(passages)
+    vector_store = Mock(spec=ZillizVectorStore)
+    stored = set()
+
+    def upsert(entries):
+        assert _write_states(db) == [("pending", True, False)] * len(passages)
+        if not fail_after_upsert and vector_store.upsert_batch.call_count == 1:
+            raise RemoteError("ZILLIZ_UNAVAILABLE")
+        stored.update(document_id for document_id, _, _ in entries)
+
+    vector_store.upsert_batch.side_effect = upsert
+    with psycopg.connect(db.info.dsn, autocommit=True) as connection:
+        connection.execute("SET ROLE supermarket_ingestor")
+        if fail_after_upsert:
+            finish = Mock(side_effect=RuntimeError("injected finish failure"))
+            with monkeypatch.context() as patch:
+                patch.setattr(worker, "finish_vector_writes", finish)
+                with pytest.raises(RuntimeError, match="injected finish failure"):
+                    worker.drain(connection, embedder, vector_store, batch_size=len(passages))
+            finish.assert_called_once()
+            assert stored == set(passages)
+        else:
+            result = worker.drain(connection, embedder, vector_store, batch_size=len(passages))
+            assert result.stopped_for == "ZILLIZ_UNAVAILABLE"
+            assert (result.ready, result.retry) == (0, len(passages))
+            assert not stored
+
+        assert _write_states(db) == [("pending", True, not fail_after_upsert)] * len(passages)
+        _assert_batch_unlocked(db, passages)
+        if fail_after_upsert:
+            _expire_claims(db, *passages)
+        else:
+            db.execute(
+                "UPDATE public.product_embedding_revisions SET next_attempt_at=clock_timestamp()"
+            )
+
+        result = worker.drain(connection, embedder, vector_store, batch_size=len(passages))
+        assert (result.ready, result.retry, result.stale) == (len(passages), 0, 0)
+        assert vector_store.upsert_batch.call_count == 2
+        assert stored == set(passages)
+        assert _write_states(db) == [("ready", True, True)] * len(passages)
+        _assert_batch_unlocked(db, passages)
+
+
+@pytest.mark.parametrize("include_live", [False, True])
+def test_drain_excludes_contested_and_expired_claims(migration_db, include_live):
+    db = migration_db
+    contested, expired, live = _queue_batch(db)
+    document_ids = (contested, expired, live) if include_live else (contested, expired)
+
+    def embed(passages, contract):
+        _expire_claims(db, expired)
+        return (Vectors((1.0,)),) * len(passages)
+
+    embedder = Mock(spec=GeminiEmbedder)
+    embedder.embed_batch.side_effect = embed
+    vector_store = Mock(spec=ZillizVectorStore)
+    with psycopg.connect(db.info.dsn, autocommit=True) as connection:
+        connection.execute("SET ROLE supermarket_ingestor")
+        with embeddings.lock_vector_document(db, contested) as acquired:
+            assert acquired
+            (before,) = db.execute("SELECT clock_timestamp()").fetchone()
+            result = worker.drain(
+                connection,
+                embedder,
+                vector_store,
+                batch_size=len(document_ids),
+                limit=len(document_ids),
+                document_ids=document_ids,
+            )
+            after, next_attempt, lease = db.execute(
+                "SELECT clock_timestamp(), next_attempt_at, lease_token "
+                "FROM public.product_embedding_revisions WHERE document_id=%s",
+                (contested,),
+            ).fetchone()
+            assert before + timedelta(seconds=1) <= next_attempt <= after + timedelta(seconds=1)
+            assert lease is None
+
+        assert (result.ready, result.retry, result.stale) == (int(include_live), 1, 1)
+        if include_live:
+            vector_store.upsert_batch.assert_called_once_with([(live, "IL", (1.0,))])
+        else:
+            vector_store.upsert_batch.assert_not_called()
+        _assert_batch_unlocked(db, document_ids)
 
 
 def test_product_revisions_and_migration_preserve_catalog_contract(migration_db):
