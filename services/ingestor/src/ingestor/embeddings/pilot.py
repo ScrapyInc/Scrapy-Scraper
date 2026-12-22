@@ -9,9 +9,8 @@ from ..environment import load_environment
 from ..logging import create_logger
 from ..repository.connection import make_connection_factory
 from ..repository.embeddings import enroll_pilot
-from .client import NvidiaEmbedder
+from .client import GeminiEmbedder
 from .remote import RemoteError
-from .text import CONTRACT
 from .vector_store import ZillizVectorStore
 from .worker import drain
 
@@ -24,9 +23,14 @@ def main() -> int:
         services = load_embedding_service_settings(env)
         connect = make_connection_factory(env["DATABASE_URL"], env=env)
         batch_size = settings.embedding_batch_size
+        contract = settings.embedding.contract
         with connect() as connection, httpx.Client(timeout=10, trust_env=False) as http:
             store = ZillizVectorStore(
-                http, services.zilliz_uri, services.zilliz_token, services.zilliz_collection
+                http,
+                services.zilliz_uri,
+                services.zilliz_token,
+                services.zilliz_collection,
+                dimensions=contract.dimensions,
             )
             store.validate_schema()
             rows_before = store.row_count()
@@ -41,7 +45,9 @@ def main() -> int:
             started = monotonic()
             result = drain(
                 connection,
-                NvidiaEmbedder(http, services.nvidia_api_key, batch_size),
+                GeminiEmbedder(
+                    http, services.embedding_api_key, services.embedding_base_url, batch_size
+                ),
                 store,
                 batch_size=batch_size,
                 limit=len(documents),
@@ -71,17 +77,17 @@ def main() -> int:
                 superseded_count=superseded,
                 elapsed_seconds=round(elapsed, 2),
                 ready_per_minute=round(60 * len(ready) / elapsed, 2),
-                vector_bytes=4 * (CONTRACT.dimensions + CONTRACT.short_dimensions) * len(ready),
+                vector_bytes=4 * contract.dimensions * len(ready),
                 error_code=result.stopped_for,
             )
-            both_vectors_verified = ready.issuperset(pair) and store.verify_documents(pair)
+            pair_verified = ready.issuperset(pair) and store.verify_documents(pair)
             logger.info(
                 "embeddings.pilot_verified",
                 "Pilot vector verification completed",
                 zilliz_rows_after=store.row_count(),
-                duplicate_pair_verified=both_vectors_verified,
+                duplicate_pair_verified=pair_verified,
             )
-            return int(len(ready) != len(documents) or not both_vectors_verified)
+            return int(len(ready) != len(documents) or not pair_verified)
     except RemoteError as error:
         logger.error("embeddings.pilot_failed", "Pilot stopped", error_code=str(error))
         return 1

@@ -6,7 +6,11 @@ from dataclasses import dataclass
 import httpx
 import psycopg
 
-from ..config import ConfigurationError, load_vector_store_settings
+from ..config import (
+    ConfigurationError,
+    load_embedding_settings,
+    load_vector_store_settings,
+)
 from ..logging.types import Logger
 from ..repository.connection import DatabaseConnectionError
 from ..repository.embeddings import (
@@ -110,12 +114,17 @@ def run_country_operation(
 ) -> int:
     try:
         settings = load_vector_store_settings(env)
+        contract = load_embedding_settings(env).contract
         with (
             connect() as connection,
             httpx.Client(timeout=10, trust_env=False) as http,
         ):
             store = ZillizVectorStore(
-                http, settings.zilliz_uri, settings.zilliz_token, settings.zilliz_collection
+                http,
+                settings.zilliz_uri,
+                settings.zilliz_token,
+                settings.zilliz_collection,
+                dimensions=contract.dimensions,
             )
             store.validate_schema()
             if audit:

@@ -8,7 +8,7 @@ import psycopg
 from ..config import ConfigurationError, load_embedding_service_settings
 from ..logging.types import Logger
 from ..repository.embeddings import enroll_matching_page, matching_queue_counts
-from .client import NvidiaEmbedder
+from .client import GeminiEmbedder
 from .text import CONTRACT, EmbeddingContract
 from .vector_store import ZillizVectorStore
 from .worker import drain
@@ -57,12 +57,18 @@ def run_filtered_backfill(
             stopped_for = None
             saved = 0
             with (
-                httpx.Client(timeout=httpx.Timeout(10, read=60), trust_env=False) as nvidia,
+                httpx.Client(timeout=httpx.Timeout(10, read=60), trust_env=False) as gemini,
                 httpx.Client(timeout=10, trust_env=False) as zilliz,
             ):
-                embedder = NvidiaEmbedder(nvidia, settings.nvidia_api_key, batch_size)
+                embedder = GeminiEmbedder(
+                    gemini, settings.embedding_api_key, settings.embedding_base_url, batch_size
+                )
                 store = ZillizVectorStore(
-                    zilliz, settings.zilliz_uri, settings.zilliz_token, settings.zilliz_collection
+                    zilliz,
+                    settings.zilliz_uri,
+                    settings.zilliz_token,
+                    settings.zilliz_collection,
+                    dimensions=contract.dimensions,
                 )
                 for documents in _matching_pages(connection, name_terms, contract):
                     result = drain(
