@@ -9,7 +9,7 @@ from .client import Vectors
 from .remote import RemoteError, post_json
 from .text import CONTRACT
 
-_FIELDS = {"vector2048": CONTRACT.dimensions, "vector768": CONTRACT.short_dimensions}
+_VECTOR_FIELD = "vector"
 _SCHEMA_ERROR = "ZILLIZ_SCHEMA_MISMATCH"
 
 
@@ -29,12 +29,25 @@ def _require_country(country_code: str) -> str:
     return country_code
 
 
+def _vector_values(vector: Vectors | Sequence[float]) -> list[float]:
+    values = vector.values if isinstance(vector, Vectors) else vector
+    return [float(value) for value in values]
+
+
 class ZillizVectorStore:
-    def __init__(self, client: httpx.Client, uri: str, token: str, collection: str):
+    def __init__(
+        self,
+        client: httpx.Client,
+        uri: str,
+        token: str,
+        collection: str,
+        dimensions: int = CONTRACT.dimensions,
+    ):
         self._client = client
         self._uri = uri
         self._token = token
         self._collection = collection
+        self._dimensions = dimensions
         self._validated = False
 
     def _request(self, path: str, **params):
@@ -89,54 +102,62 @@ class ZillizVectorStore:
         if int(lengths[0]) < 2:
             raise _schema_error()
 
-        for name, dimensions in _FIELDS.items():
-            matches = [field for field in fields if field.get("name") == name]
-            if len(matches) != 1 or matches[0].get("type") != "FloatVector":
-                raise _schema_error()
-            params = _objects(matches[0].get("params"))
-            if [str(param.get("value")) for param in params if param.get("key") == "dim"] != [
-                str(dimensions)
-            ]:
-                raise _schema_error()
+        vectors = [field for field in fields if field.get("type") == "FloatVector"]
+        if len(vectors) != 1 or vectors[0].get("name") != _VECTOR_FIELD:
+            raise _schema_error()
+        vector_params = _objects(vectors[0].get("params"))
+        if [str(param.get("value")) for param in vector_params if param.get("key") == "dim"] != [
+            str(self._dimensions)
+        ]:
+            raise _schema_error()
 
-            field_indexes = [index for index in indexes if index.get("fieldName") == name]
-            if len(field_indexes) != 1:
-                raise _schema_error()
-            index_name = field_indexes[0].get("indexName")
-            if not isinstance(index_name, str) or not index_name:
-                raise _schema_error()
-            details = _objects(self._request("indexes/describe", indexName=index_name))
-            if len(details) != 1 or (
-                details[0].get("fieldName"),
-                details[0].get("indexType"),
-                details[0].get("metricType"),
-            ) != (name, "AUTOINDEX", "COSINE"):
-                raise _schema_error()
+        vector_indexes = [index for index in indexes if index.get("fieldName") == _VECTOR_FIELD]
+        if len(vector_indexes) != 1:
+            raise _schema_error()
+        index_name = vector_indexes[0].get("indexName")
+        if not isinstance(index_name, str) or not index_name:
+            raise _schema_error()
+        details = _objects(self._request("indexes/describe", indexName=index_name))
+        if len(details) != 1 or (
+            details[0].get("fieldName"),
+            details[0].get("indexType"),
+            details[0].get("metricType"),
+        ) != (_VECTOR_FIELD, "AUTOINDEX", "COSINE"):
+            raise _schema_error()
         self._validated = True
 
-    def upsert(self, document_id: int, vectors: Vectors, *, country_code: str) -> None:
-        self._upsert(
-            document_id,
-            country_code,
-            {"vector2048": vectors.full, "vector768": vectors.short},
-        )
-
-    def _upsert(self, document_id: int, country_code: str, vectors: dict) -> None:
-        if not self._validated:
-            raise _schema_error()
-        country_code = _require_country(country_code)
+    def _confirmed_upsert(self, rows: list[dict], *, partial: bool = False) -> None:
         data = self._request(
             "entities/upsert",
-            data=[{"primary_key": document_id, "country_code": country_code, **vectors}],
-            **({} if vectors else {"partialUpdate": True}),
+            data=rows,
+            **({"partialUpdate": True} if partial else {}),
         )
+        expected_ids = {str(row["primary_key"]) for row in rows}
         if (
             not isinstance(data, dict)
             or type(data.get("upsertCount")) is not int
-            or data["upsertCount"] != 1
-            or data.get("upsertIds") not in ([document_id], [str(document_id)])
+            or data["upsertCount"] != len(rows)
+            or not isinstance(data.get("upsertIds"), list)
+            or {str(value) for value in data["upsertIds"]} != expected_ids
         ):
             raise RemoteError("ZILLIZ_UPSERT_UNCONFIRMED")
+
+    def upsert_batch(self, entries: Sequence[tuple[int, str, Vectors | Sequence[float]]]) -> None:
+        if not self._validated:
+            raise _schema_error()
+        rows = [
+            {
+                "primary_key": document_id,
+                "country_code": _require_country(country_code),
+                _VECTOR_FIELD: _vector_values(vector),
+            }
+            for document_id, country_code, vector in entries
+        ]
+        if rows:
+            self._confirmed_upsert(rows)
+
+    def upsert(self, document_id: int, vectors: Vectors, *, country_code: str) -> None:
+        self.upsert_batch([(document_id, country_code, vectors)])
 
     def _get(self, ids: Sequence[int], *fields: str) -> dict[int, dict]:
         wanted = {str(document_id): document_id for document_id in ids}
@@ -162,18 +183,24 @@ class ZillizVectorStore:
     def retag_source(self, document_id: int) -> dict:
         if not self._validated:
             raise _schema_error()
-        before = self._get([document_id], "country_code", *_FIELDS).get(document_id)
-        if before is None or any(
-            not isinstance(before[field], list) or len(before[field]) != size
-            for field, size in _FIELDS.items()
+        before = self._get([document_id], "country_code", _VECTOR_FIELD).get(document_id)
+        if (
+            before is None
+            or not isinstance(before[_VECTOR_FIELD], list)
+            or len(before[_VECTOR_FIELD]) != self._dimensions
         ):
             raise RemoteError("ZILLIZ_RETAG_SOURCE_INVALID")
         return before
 
     def retag(self, document_id: int, country_code: str, before: dict) -> None:
-        """Update only the country on an existing entity and verify both stored vectors."""
-        self._upsert(document_id, country_code, {})
-        after = self._get([document_id], "country_code", *_FIELDS).get(document_id)
+        """Update only the country on an existing entity and verify the stored vector."""
+        if not self._validated:
+            raise _schema_error()
+        self._confirmed_upsert(
+            [{"primary_key": document_id, "country_code": _require_country(country_code)}],
+            partial=True,
+        )
+        after = self._get([document_id], "country_code", _VECTOR_FIELD).get(document_id)
         if after != (before | {"country_code": country_code}):
             raise RemoteError("ZILLIZ_RETAG_UNCONFIRMED")
 
@@ -217,7 +244,7 @@ class ZillizVectorStore:
             self._request(
                 "entities/get",
                 id=list(ids),
-                outputFields=["primary_key", *_FIELDS],
+                outputFields=["primary_key", _VECTOR_FIELD],
                 consistencyLevel="Strong",
             )
         )
@@ -225,8 +252,8 @@ class ZillizVectorStore:
             len(data) == 2
             and {str(row.get("primary_key")) for row in data} == {str(doc_id) for doc_id in ids}
             and all(
-                isinstance(row.get(field), list) and len(row[field]) == dimensions
+                isinstance(row.get(_VECTOR_FIELD), list)
+                and len(row[_VECTOR_FIELD]) == self._dimensions
                 for row in data
-                for field, dimensions in _FIELDS.items()
             )
         )
