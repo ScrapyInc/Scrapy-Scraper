@@ -40,9 +40,13 @@ env:
   LOG_ENV: production
   LOG_PROVIDER: console
   LOG_LEVEL: info
-  EMBEDDING_MODEL: ${{ vars.EMBEDDING_MODEL || 'nvidia/nemotron-3.5-embed-8b' }}
+  EMBEDDING_MODEL: ${{ vars.EMBEDDING_MODEL || 'gemini-embedding-2' }}
+  EMBEDDING_DIMENSIONS: ${{ vars.EMBEDDING_DIMENSIONS || '768' }}
+  EMBEDDING_BASE_URL: ${{ vars.EMBEDDING_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta' }}
   EMBEDDING_PRODUCT_FIELDS: ${{ vars.EMBEDDING_PRODUCT_FIELDS || 'item_name,manufacture_name,manufacture_item_description,quantity,unit_qty' }}
   EMBEDDING_REVISION: ${{ vars.EMBEDDING_REVISION || '1' }}
+  EMBEDDING_BATCH_SIZE: ${{ vars.EMBEDDING_BATCH_SIZE || '100' }}
+  EMBEDDING_CONCURRENCY: ${{ vars.EMBEDDING_CONCURRENCY || '1' }}
   RUN_LEASE_SECONDS: ${{ vars.RUN_LEASE_SECONDS || '300' }}
   HEARTBEAT_SECONDS: ${{ vars.HEARTBEAT_SECONDS || '30' }}
 jobs:
@@ -88,8 +92,7 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
           DATABASE_SSLROOTCERT: Temp/database-ca.crt
-          EMBEDDING_BATCH_SIZE: ${{ vars.EMBEDDING_BATCH_SIZE || secrets.EMBEDDING_BATCH_SIZE || '16' }}
-          NVIDIA_NIM_KEY: ${{ secrets.NVIDIA_NIM_KEY }}
+          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
           ZILLIZ_URI: ${{ secrets.ZILLIZ_URI }}
           ZILLIZ_TOKEN: ${{ secrets.ZILLIZ_TOKEN }}
           ZILLIZ_COLLECTION: ${{ vars.ZILLIZ_COLLECTION || secrets.ZILLIZ_COLLECTION }}
@@ -122,11 +125,10 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
           DATABASE_SSLROOTCERT: Temp/database-ca.crt
-          EMBEDDING_BACKFILL_NAME_TERMS: ${{ vars.EMBEDDING_BACKFILL_NAME_TERMS }}
         shell: bash
         run: |
           bash .github/scripts/with-database-ca.sh .venv312/bin/python -m ingestor.cli \
-            embeddings-backfill
+            embeddings-backfill --all --page-size 1000
       - name: Run the embedding pilot or embed selected product names
         if: inputs.mode == 'embeddings-pilot' || inputs.mode == 'embeddings-backfill-by-name'
         env:
@@ -135,8 +137,7 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
           DATABASE_SSLROOTCERT: Temp/database-ca.crt
-          EMBEDDING_BATCH_SIZE: ${{ vars.EMBEDDING_BATCH_SIZE || secrets.EMBEDDING_BATCH_SIZE || '16' }}
-          NVIDIA_NIM_KEY: ${{ secrets.NVIDIA_NIM_KEY }}
+          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
           ZILLIZ_URI: ${{ secrets.ZILLIZ_URI }}
           ZILLIZ_TOKEN: ${{ secrets.ZILLIZ_TOKEN }}
           ZILLIZ_COLLECTION: ${{ vars.ZILLIZ_COLLECTION || secrets.ZILLIZ_COLLECTION }}
