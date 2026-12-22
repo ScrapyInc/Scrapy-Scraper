@@ -60,6 +60,15 @@ def _seed_products(db, chain_codes):
             )
 
 
+def _expire_claims(db, *document_ids):
+    db.execute(
+        "UPDATE public.product_embedding_revisions "
+        "SET lease_expires_at=clock_timestamp() - interval '1 second' "
+        "WHERE document_id=ANY(%s)",
+        (list(document_ids),),
+    )
+
+
 def test_cleanup_migration_only_allows_worker_to_remove_safe_retired_revisions(migration_db):
     db = migration_db
     migrations = load_migrations(ROOT)
@@ -154,6 +163,88 @@ def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
     assert {job.document_id for job in jobs} == set(cohort)
     assert [job.passage for job in jobs] == ["Milk", "Milk"]
     assert [job.passage for job in claim_due(db, 64)] == ["Bread"]
+
+
+def test_begin_vector_writes_marks_only_current_live_claims_and_commits(migration_db):
+    db = migration_db
+    apply_migrations(db, load_migrations(ROOT))
+    passages = {code: code for code in ("live", "expired", "reclaimed", "retired")}
+    reconcile(db, "victory", passages)
+    jobs = {job.passage: job for job in claim_due(db, 10)}
+    expired_id = jobs["expired"].document_id
+    reclaimed_id = jobs["reclaimed"].document_id
+    _expire_claims(db, expired_id, reclaimed_id)
+    (new_claim,) = claim_due(db, 1, document_ids=(reclaimed_id,))
+    assert new_claim.token != jobs["reclaimed"].token
+    reconcile(db, "victory", {"retired": "Replacement"})
+
+    live_id = jobs["live"].document_id
+    with psycopg.connect(db.info.dsn, autocommit=True) as worker:
+        worker.execute("SET ROLE supermarket_ingestor")
+        batch = sorted(jobs.values(), key=lambda job: job.document_id, reverse=True)
+        assert embeddings.begin_vector_writes(worker, batch) == {live_id: False}
+
+    assert db.execute(
+        "SELECT document_id FROM public.product_embedding_revisions WHERE vector_write_unresolved"
+    ).fetchall() == [(live_id,)]
+
+
+def test_finish_vector_writes_preserves_prior_markers_and_only_finishes_live_successes(
+    migration_db,
+):
+    db = migration_db
+    apply_migrations(db, load_migrations(ROOT))
+    passages = {
+        code: code for code in ("fresh", "ambiguous", "expired", "reclaimed", "unconfirmed")
+    }
+    reconcile(db, "victory", passages)
+    jobs = {job.passage: job for job in claim_due(db, 10)}
+
+    def states():
+        return {
+            code: (status, unresolved, token, expires_at)
+            for code, status, unresolved, token, expires_at in db.execute(
+                "SELECT item_code, status, vector_write_unresolved, lease_token, lease_expires_at "
+                "FROM public.product_embedding_revisions"
+            )
+        }
+
+    ambiguous = jobs["ambiguous"]
+    with psycopg.connect(db.info.dsn, autocommit=True) as first_worker:
+        first_worker.execute("SET ROLE supermarket_ingestor")
+        assert embeddings.begin_vector_writes(first_worker, (ambiguous,)) == {
+            ambiguous.document_id: False
+        }
+    _expire_claims(db, ambiguous.document_id)
+    (jobs["ambiguous"],) = claim_due(db, 1, document_ids=(ambiguous.document_id,))
+
+    with psycopg.connect(db.info.dsn, autocommit=True) as worker:
+        worker.execute("SET ROLE supermarket_ingestor")
+        batch = sorted(jobs.values(), key=lambda job: job.document_id, reverse=True)
+        prior_unresolved = embeddings.begin_vector_writes(worker, batch)
+        assert prior_unresolved == {
+            job.document_id: code == "ambiguous" for code, job in jobs.items()
+        }
+
+        expired_id = jobs["expired"].document_id
+        reclaimed_id = jobs["reclaimed"].document_id
+        _expire_claims(db, expired_id, reclaimed_id)
+        (replacement,) = claim_due(db, 1, document_ids=(reclaimed_id,))
+        assert replacement.token != jobs["reclaimed"].token
+
+        before = states()
+        assert all(
+            status == "pending" and unresolved and token is not None
+            for status, unresolved, token, _ in before.values()
+        )
+        successes = [job for job in batch if job != jobs["unconfirmed"]]
+        assert embeddings.finish_vector_writes(worker, successes, prior_unresolved) == (2, 2)
+
+    assert states() == {
+        **before,
+        "fresh": ("ready", False, None, None),
+        "ambiguous": ("ready", True, None, None),
+    }
 
 
 def test_product_revisions_and_migration_preserve_catalog_contract(migration_db):
