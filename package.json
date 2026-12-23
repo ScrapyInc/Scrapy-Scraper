@@ -1,0 +1,10 @@
+{
+  "name": "scrapy-scraper-tooling",
+  "private": true,
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
+}
