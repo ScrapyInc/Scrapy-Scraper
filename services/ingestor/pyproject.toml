@@ -23,7 +23,7 @@ cache-dir = "../../Temp/ruff-cache"
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "BLE", "T10", "T20", "ERA", "ASYNC", "DTZ", "S", "C90", "PGH", "RUF100", "TRY", "UP"]
-ignore = ["TRY003"]
+ignore = ["TRY003", "S101"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 15
