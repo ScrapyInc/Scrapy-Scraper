@@ -5,6 +5,7 @@
     "node": ">=24 <25"
   },
   "devDependencies": {
+    "lefthook": "2.3.3",
     "typescript": "6.0.3"
   }
 }
