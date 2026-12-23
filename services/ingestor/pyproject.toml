@@ -33,3 +33,15 @@ max-complexity = 15
 
 [tool.ruff.lint.isort]
 known-first-party = ["ingestor"]
+
+[tool.vulture]
+min_confidence = 80
+exclude = [
+    "*/services/ingestor/.venv/*",
+    "*/services/ingestor/.venv312/*",
+    "*/services/ingestor/venv/*",
+    "*/services/ingestor/dist/*",
+    "*/services/ingestor/build/*",
+    "*/services/ingestor/node_modules/*",
+    "*/__pycache__/*",
+]
