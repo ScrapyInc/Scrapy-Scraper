@@ -1,0 +1,206 @@
+name: Quality Gates
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality-python:
+    name: quality-python
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      TEMP: ${{ github.workspace }}/Temp
+      TMP: ${{ github.workspace }}/Temp
+      TMPDIR: ${{ github.workspace }}/Temp
+      UV_CACHE_DIR: ${{ github.workspace }}/Temp/uv-cache
+      UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/.runtime/python
+      UV_PYTHON_BIN_DIR: ${{ github.workspace }}/.runtime/bin
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv312
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache uv downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/Temp/uv-cache
+          key: ${{ runner.os }}-uv-0.13.6-py3.12.16-${{ hashFiles('services/ingestor/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-0.13.6-py3.12.16-
+      - id: setup
+        uses: ./.github/actions/setup-ingestor
+        with:
+          development: 'true'
+      - name: Ruff check
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: services/ingestor
+        run: '"${GITHUB_WORKSPACE}/.venv312/bin/ruff" check .'
+      - name: Ruff format
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: services/ingestor
+        run: '"${GITHUB_WORKSPACE}/.venv312/bin/ruff" format --check .'
+      - name: Pyright
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: services/ingestor
+        run: '"${GITHUB_WORKSPACE}/.venv312/bin/pyright" --pythonpath "${GITHUB_WORKSPACE}/.venv312/bin/python"'
+      - name: Vulture
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: services/ingestor
+        run: '"${GITHUB_WORKSPACE}/.venv312/bin/vulture" . --min-confidence 80'
+
+  quality-dependency-audit:
+    name: quality-dependency-audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      TEMP: ${{ github.workspace }}/Temp
+      TMP: ${{ github.workspace }}/Temp
+      TMPDIR: ${{ github.workspace }}/Temp
+      UV_CACHE_DIR: ${{ github.workspace }}/Temp/uv-cache
+      UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/.runtime/python
+      UV_PYTHON_BIN_DIR: ${{ github.workspace }}/.runtime/bin
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv312
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache uv downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/Temp/uv-cache
+          key: ${{ runner.os }}-uv-0.13.6-py3.12.16-${{ hashFiles('services/ingestor/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-0.13.6-py3.12.16-
+      - uses: ./.github/actions/setup-ingestor
+        with:
+          development: 'false'
+      - name: Export hashed requirements and run pip-audit
+        shell: bash
+        working-directory: services/ingestor
+        run: |
+          set -euo pipefail
+          "${GITHUB_WORKSPACE}/Temp/bin/uv" export --locked --extra dev --no-emit-project --format requirements.txt --output-file "${GITHUB_WORKSPACE}/Temp/requirements.txt"
+          "${GITHUB_WORKSPACE}/Temp/bin/uv" tool run --python 3.12.16 --no-python-downloads --from pip-audit==2.10.1 \
+            pip-audit --require-hashes --disable-pip --progress-spinner=off -r "${GITHUB_WORKSPACE}/Temp/requirements.txt"
+
+  quality-sast:
+    name: quality-sast
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Opengrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Temp/bin
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            https://github.com/opengrep/opengrep/releases/download/v2.2.0/opengrep_linux_x86 \
+            --output Temp/bin/opengrep
+          echo 'c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74  Temp/bin/opengrep' | sha256sum --check
+          chmod +x Temp/bin/opengrep
+      - name: Run Opengrep cross-file SAST
+        shell: bash
+        run: |
+          set -euo pipefail
+          Temp/bin/opengrep scan \
+            --config .opengrep/rules.yml \
+            --enable-interfile \
+            --dataflow-traces \
+            --error \
+            --exclude=.venv \
+            --exclude=.venv312 \
+            --exclude=venv \
+            --exclude=.runtime \
+            --exclude=node_modules \
+            --exclude=dist \
+            --exclude=build \
+            --exclude=Temp \
+            --exclude=.agents \
+            --exclude=__pycache__ \
+            --exclude=.ruff_cache \
+            --exclude=.pytest_cache \
+            --exclude=services/ingestor/.venv \
+            --exclude=services/ingestor/.venv312 \
+            --exclude=services/ingestor/dist \
+            --exclude=services/ingestor/build \
+            .
+
+  quality-source-comments:
+    name: quality-source-comments
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      TEMP: ${{ github.workspace }}/Temp
+      TMP: ${{ github.workspace }}/Temp
+      TMPDIR: ${{ github.workspace }}/Temp
+      UV_CACHE_DIR: ${{ github.workspace }}/Temp/uv-cache
+      UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/.runtime/python
+      UV_PYTHON_BIN_DIR: ${{ github.workspace }}/.runtime/bin
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv312
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install locked Node tooling dependencies
+        run: npm ci
+      - name: Cache uv downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/Temp/uv-cache
+          key: ${{ runner.os }}-uv-0.13.6-py3.12.16-${{ hashFiles('services/ingestor/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-0.13.6-py3.12.16-
+      - uses: ./.github/actions/setup-ingestor
+        with:
+          development: 'false'
+      - name: Check tracked source files for comments
+        run: node scripts/no-src-comments.mjs --all --python .venv312/bin/python
+
+  quality-diff-integrity:
+    name: quality-diff-integrity
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Check PR diff for weakened guardrails
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git rev-parse --verify "${PR_BASE_SHA}^{commit}"
+          git rev-parse --verify "${PR_HEAD_SHA}^{commit}"
+          git checkout --detach "${PR_HEAD_SHA}"
+          npx --yes github:keesjanlv/orin#a1f759b58d5debeb840b02040c797ff4139d36a0 \
+            --strict \
+            --no-color \
+            --base "${PR_BASE_SHA}"
