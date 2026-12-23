@@ -10,7 +10,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = ["httpx==0.28.1", "defusedxml==0.7.1", "tzdata==2026.6", "psycopg[binary]==3.3.6", "python-dotenv==1.2.4"]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff", "build", "hatchling==1.30.1"]
+dev = ["pytest", "ruff", "build", "hatchling==1.30.1", "pyright", "vulture"]
 probe = ["israeli-prices==0.2.0"]
 
 [tool.hatch.build.targets.wheel]
@@ -22,7 +22,14 @@ line-length = 100
 cache-dir = "../../Temp/ruff-cache"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "W", "F", "I", "B", "BLE", "T10", "T20", "ERA", "ASYNC", "DTZ", "S", "C90", "PGH", "RUF100", "TRY", "UP"]
+ignore = ["TRY003"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["ingestor"]
