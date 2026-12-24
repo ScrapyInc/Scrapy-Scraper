@@ -1,0 +1,25 @@
+pre-commit:
+  jobs:
+    - name: ruff-check
+      root: services/ingestor
+      glob: "*.py"
+      run: uv run --locked --extra dev ruff check --fix {staged_files}
+      stage_fixed: true
+      fail_text: "Fix all lint, type, and comment violations. Never bypass the hook with --no-verify or suppression comments."
+    - name: ruff-format
+      root: services/ingestor
+      glob: "*.py"
+      run: uv run --locked --extra dev ruff format {staged_files}
+      stage_fixed: true
+      fail_text: "Fix all lint, type, and comment violations. Never bypass the hook with --no-verify or suppression comments."
+    - group:
+        parallel: true
+        jobs:
+          - name: pyright
+            root: services/ingestor
+            glob: "*.py"
+            run: uv run --locked --extra dev pyright {staged_files}
+            fail_text: "Fix all lint, type, and comment violations. Never bypass the hook with --no-verify or suppression comments."
+          - name: no-src-comments
+            run: uv run --project services/ingestor --locked --extra dev node scripts/no-src-comments.mjs --staged --python python
+            fail_text: "Fix all lint, type, and comment violations. Never bypass the hook with --no-verify or suppression comments."

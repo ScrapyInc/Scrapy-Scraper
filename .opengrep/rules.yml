@@ -1,0 +1,121 @@
+rules:
+  - id: scrapy-scraper-tainted-sql-execute
+    mode: taint
+    severity: ERROR
+    languages:
+      - python
+    options:
+      taint_interfile: true
+    message: >-
+      Untrusted external feed or CLI input flows into the SQL statement passed to .execute().
+      Use a static SQL statement with parameterized placeholders instead.
+    metadata:
+      category: security
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"
+    pattern-sources:
+      - pattern: response.json()
+      - pattern: response.text
+      - pattern: response.content
+      - pattern: json.loads(...)
+      - pattern: sys.argv
+      - pattern: input(...)
+      - pattern: ET.fromstring(...)
+      - pattern: ElementTree.fromstring(...)
+    pattern-sanitizers:
+      - pattern: int(...)
+      - pattern: float(...)
+      - pattern: psycopg.sql.Identifier(...)
+      - pattern: psycopg.sql.Literal(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $CONN.execute($SQL, ...)
+              - pattern: $CONN.executemany($SQL, ...)
+          - focus-metavariable: $SQL
+
+  - id: scrapy-scraper-tainted-shell-exec
+    mode: taint
+    severity: ERROR
+    languages:
+      - python
+    options:
+      taint_interfile: true
+    message: >-
+      Untrusted external feed or CLI input flows into a subprocess or OS shell execution sink.
+      Avoid shell invocation with untrusted data and pass explicit argument lists without shell=True.
+    metadata:
+      category: security
+      cwe: "CWE-78: Improper Neutralization of Special Elements used in an OS Command"
+    pattern-sources:
+      - pattern: response.json()
+      - pattern: response.text
+      - pattern: response.content
+      - pattern: json.loads(...)
+      - pattern: sys.argv
+      - pattern: input(...)
+      - pattern: ET.fromstring(...)
+      - pattern: ElementTree.fromstring(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: subprocess.run($CMD, ...)
+              - pattern: subprocess.Popen($CMD, ...)
+              - pattern: subprocess.call($CMD, ...)
+              - pattern: subprocess.check_call($CMD, ...)
+              - pattern: subprocess.check_output($CMD, ...)
+              - pattern: os.system($CMD)
+              - pattern: os.popen($CMD, ...)
+          - focus-metavariable: $CMD
+
+  - id: scrapy-scraper-tainted-outbound-http
+    mode: taint
+    severity: ERROR
+    languages:
+      - python
+    options:
+      taint_interfile: true
+    message: >-
+      Untrusted external feed or CLI input flows into an outbound HTTP request URL.
+      Route external fetches through BoundedClient with an explicit host allowlist.
+    metadata:
+      category: security
+      cwe: "CWE-918: Server-Side Request Forgery (SSRF)"
+    pattern-sources:
+      - pattern: response.json()
+      - pattern: response.text
+      - pattern: response.content
+      - pattern: json.loads(...)
+      - pattern: sys.argv
+      - pattern: input(...)
+      - pattern: ET.fromstring(...)
+      - pattern: ElementTree.fromstring(...)
+    pattern-sanitizers:
+      - pattern: self._validate_url(...)
+      - pattern: urllib.parse.quote(...)
+      - pattern: urllib.parse.urlencode(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: httpx.get($URL, ...)
+              - pattern: httpx.post($URL, ...)
+              - pattern: httpx.put($URL, ...)
+              - pattern: httpx.delete($URL, ...)
+              - pattern: httpx.patch($URL, ...)
+              - pattern: httpx.request($METHOD, $URL, ...)
+              - pattern: urllib.request.urlopen($URL, ...)
+          - focus-metavariable: $URL
+      - patterns:
+          - pattern-either:
+              - pattern: $CLIENT.get($URL, ...)
+              - pattern: $CLIENT.post($URL, ...)
+              - pattern: $CLIENT.put($URL, ...)
+              - pattern: $CLIENT.delete($URL, ...)
+              - pattern: $CLIENT.patch($URL, ...)
+              - pattern: $CLIENT.request($METHOD, $URL, ...)
+              - pattern: $CLIENT.build_request($METHOD, $URL, ...)
+          - metavariable-type:
+              metavariable: $CLIENT
+              types:
+                - httpx.Client
+                - httpx.AsyncClient
+          - focus-metavariable: $URL

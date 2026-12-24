@@ -234,3 +234,6 @@ tasks/*
 docs/*
 SPEC-*
 CAPABILITY-*
+
+# Node dependencies for source comment tooling
+node_modules/
