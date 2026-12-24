@@ -1,9 +1,0 @@
-name: Verification valid expression (disposable)
-on:
-  pull_request:
-jobs:
-  verify-valid-expression:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Evaluate expression
-        run: echo "${{ github.event.pull_request.number }}"
