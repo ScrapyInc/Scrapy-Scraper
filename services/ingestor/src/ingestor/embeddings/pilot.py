@@ -1,18 +1,38 @@
-"""Run a one-time, measured embedding pilot from the hosted workflow."""
-
 from time import monotonic
 
 import httpx
+import psycopg
 
-from ..config import load_embedding_service_settings, load_settings
-from ..environment import load_environment
+from ..config import ConfigurationError, load_embedding_service_settings, load_settings
+from ..environment import EnvironmentFileError, load_environment
 from ..logging import create_logger
-from ..repository.connection import make_connection_factory
+from ..logging.types import Logger
+from ..repository.connection import DatabaseConnectionError, make_connection_factory, require_int
 from ..repository.embeddings import enroll_pilot
 from .client import GeminiEmbedder
 from .remote import RemoteError
 from .vector_store import ZillizVectorStore
 from .worker import drain
+
+_PILOT_ERRORS = (
+    ConfigurationError,
+    EnvironmentFileError,
+    DatabaseConnectionError,
+    psycopg.Error,
+    httpx.HTTPError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+)
+
+
+def _log_pilot_remote_failure(logger: Logger, error: RemoteError) -> None:
+    logger.error("embeddings.pilot_failed", "Pilot stopped", error_code=str(error))
+
+
+def _log_pilot_failure(logger: Logger, error: Exception) -> None:
+    logger.error("embeddings.pilot_failed", "Pilot stopped", error=error)
 
 
 def main() -> int:
@@ -56,18 +76,19 @@ def main() -> int:
             )
             elapsed = monotonic() - started
             ready = {
-                doc_id
-                for (doc_id,) in connection.execute(
+                require_int(row[0])
+                for row in connection.execute(
                     "SELECT document_id FROM public.ready_product_embeddings "
                     "WHERE document_id = ANY(%s)",
                     (list(documents),),
                 )
             }
-            superseded = connection.execute(
+            superseded_row = connection.execute(
                 "SELECT count(*) FROM public.product_embedding_revisions "
                 "WHERE document_id = ANY(%s) AND NOT is_current",
                 (list(documents),),
-            ).fetchone()[0]
+            ).fetchone()
+            superseded = 0 if superseded_row is None else require_int(superseded_row[0])
             logger.info(
                 "embeddings.pilot_drain_finished",
                 "Pilot cohort drained",
@@ -89,10 +110,10 @@ def main() -> int:
             )
             return int(len(ready) != len(documents) or not pair_verified)
     except RemoteError as error:
-        logger.error("embeddings.pilot_failed", "Pilot stopped", error_code=str(error))
+        _log_pilot_remote_failure(logger, error)
         return 1
-    except Exception as error:
-        logger.error("embeddings.pilot_failed", "Pilot stopped", error=error)
+    except _PILOT_ERRORS as error:
+        _log_pilot_failure(logger, error)
         return 1
     finally:
         logger.flush()

@@ -1,19 +1,35 @@
-"""Resume a bounded, database-only enrollment pass through the catalog."""
-
 from collections.abc import Callable
 
 import psycopg
 
 from ..config import EmbeddingSettings
 from ..logging.types import Logger
+from ..repository.connection import DatabaseConnectionError, require_optional_str
 from ..repository.embeddings import backfill_page, queue_counts
+
+_BACKFILL_ERRORS = (
+    DatabaseConnectionError,
+    psycopg.Error,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+)
 
 
 def _saved_cursor(connection: psycopg.Connection) -> tuple[str | None, str | None]:
     row = connection.execute(
         "SELECT chain_id, item_code FROM public.product_embedding_backfill WHERE singleton"
     ).fetchone()
-    return (None, None) if row is None else (row[0], row[1])
+    return (
+        (None, None)
+        if row is None
+        else (require_optional_str(row[0]), require_optional_str(row[1]))
+    )
+
+
+def _log_backfill_failed(logger: Logger, error: Exception) -> None:
+    logger.error("embeddings.backfill_failed", "Embedding backfill stopped", error=error)
 
 
 def run_embedding_backfill(
@@ -56,8 +72,8 @@ def run_embedding_backfill(
     except KeyboardInterrupt:
         logger.warn("embeddings.backfill_cancelled", "Embedding backfill cancelled")
         return 130
-    except Exception as error:
-        logger.error("embeddings.backfill_failed", "Embedding backfill stopped", error=error)
+    except _BACKFILL_ERRORS as error:
+        _log_backfill_failed(logger, error)
         return 1
 
     logger.info(

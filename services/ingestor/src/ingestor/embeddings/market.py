@@ -1,5 +1,3 @@
-"""Tag and reconcile current ready vectors without running an embedding model."""
-
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -102,6 +100,19 @@ def audit_countries(
     )
 
 
+def _log_country_config_error(logger: Logger, error: ConfigurationError) -> None:
+    logger.error("configuration.invalid", str(error))
+
+
+def _log_country_failure(logger: Logger, error: Exception, after: int) -> None:
+    logger.error(
+        "embeddings.country_operation_failed",
+        "Country operation stopped",
+        error=error,
+        next_after=after,
+    )
+
+
 def run_country_operation(
     connect: Callable[[], psycopg.Connection],
     env: Mapping[str, str],
@@ -152,15 +163,10 @@ def run_country_operation(
                 if page.complete:
                     break
     except ConfigurationError as error:
-        logger.error("configuration.invalid", str(error))
+        _log_country_config_error(logger, error)
         return 2
     except (DatabaseConnectionError, psycopg.Error, RemoteError) as error:
-        logger.error(
-            "embeddings.country_operation_failed",
-            "Country operation stopped",
-            error=error,
-            next_after=after,
-        )
+        _log_country_failure(logger, error, after)
         return 1
     except KeyboardInterrupt:
         logger.warn(

@@ -1,5 +1,3 @@
-"""Enroll and drain only products selected by catalog name tokens."""
-
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import httpx
@@ -7,21 +5,42 @@ import psycopg
 
 from ..config import ConfigurationError, load_embedding_service_settings
 from ..logging.types import Logger
+from ..repository.connection import DatabaseConnectionError, require_str
 from ..repository.embeddings import enroll_matching_page, matching_queue_counts
 from .client import GeminiEmbedder
+from .remote import RemoteError
 from .text import CONTRACT, EmbeddingContract
 from .vector_store import ZillizVectorStore
 from .worker import drain
 
 _PAGE_SIZE = 250
+_FILTERED_ERRORS = (
+    DatabaseConnectionError,
+    RemoteError,
+    psycopg.Error,
+    httpx.HTTPError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+)
+
+
+def _log_filtered_config_error(logger: Logger, error: ConfigurationError) -> None:
+    logger.error("embeddings.configuration_invalid", str(error))
+
+
+def _log_filtered_failure(logger: Logger, error: Exception) -> None:
+    logger.error("embeddings.filtered_failed", "Filtered backfill stopped", error=error)
 
 
 def _matching_pages(
     connection: psycopg.Connection, name_terms: Sequence[str], contract: EmbeddingContract
 ) -> Iterator[tuple[int, ...]]:
     chains = connection.execute("SELECT id FROM public.chains ORDER BY id").fetchall()
-    for (chain,) in chains:
-        after = None
+    for row in chains:
+        chain = require_str(row[0])
+        after: str | None = None
         while True:
             after, documents = enroll_matching_page(
                 connection, chain, after, _PAGE_SIZE, name_terms=name_terms, contract=contract
@@ -54,7 +73,7 @@ def run_filtered_backfill(
             settings = load_embedding_service_settings(env)
             before = matching_queue_counts(connection, name_terms)
             logger.info("embeddings.filtered_started", "Filtered backfill started", **before)
-            stopped_for = None
+            stopped_for: str | None = None
             saved = 0
             with (
                 httpx.Client(timeout=httpx.Timeout(10, read=60), trust_env=False) as gemini,
@@ -99,13 +118,13 @@ def run_filtered_backfill(
                         break
             after = matching_queue_counts(connection, name_terms)
     except ConfigurationError as error:
-        logger.error("embeddings.configuration_invalid", str(error))
+        _log_filtered_config_error(logger, error)
         return 2
     except KeyboardInterrupt:
         logger.warn("embeddings.filtered_cancelled", "Filtered backfill cancelled")
         return 130
-    except Exception as error:
-        logger.error("embeddings.filtered_failed", "Filtered backfill stopped", error=error)
+    except _FILTERED_ERRORS as error:
+        _log_filtered_failure(logger, error)
         return 1
 
     complete = not stopped_for and after["ready_count"] == after["matched_count"]
