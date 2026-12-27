@@ -1,10 +1,9 @@
-"""Canonical passage text and the contract used to detect changed inputs."""
-
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass
 from itertools import groupby
+from typing import TypeGuard
 
 DEFAULT_PRODUCT_FIELDS = (
     "item_name",
@@ -31,14 +30,44 @@ class EmbeddingContract:
 CONTRACT = EmbeddingContract()
 
 
-def contract_from_record(record: dict | None) -> EmbeddingContract:
+def _is_object_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
+    return isinstance(value, Mapping)
+
+
+def _is_object_seq(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
+    return isinstance(value, (list, tuple))
+
+
+def contract_from_record(record: object) -> EmbeddingContract:
     if record is None:
         return CONTRACT
-    known = {field.name for field in fields(EmbeddingContract)}
-    data = {key: value for key, value in record.items() if key in known}
-    if "product_fields" in data:
-        data["product_fields"] = tuple(data["product_fields"])
-    return EmbeddingContract(**data)
+    if not _is_object_mapping(record):
+        raise TypeError("Embedding contract record must be a mapping")
+    text_version = record.get("text_version", CONTRACT.text_version)
+    model = record.get("model", CONTRACT.model)
+    task = record.get("task", CONTRACT.task)
+    dimensions = record.get("dimensions", CONTRACT.dimensions)
+    raw_fields = record.get("product_fields", CONTRACT.product_fields)
+    revision = record.get("revision", CONTRACT.revision)
+    if (
+        type(text_version) is not int
+        or not isinstance(model, str)
+        or not isinstance(task, str)
+        or type(dimensions) is not int
+        or not _is_object_seq(raw_fields)
+        or any(not isinstance(item, str) for item in raw_fields)
+        or type(revision) is not int
+    ):
+        raise TypeError("Invalid embedding contract record")
+    product_fields = tuple(item for item in raw_fields if isinstance(item, str))
+    return EmbeddingContract(
+        text_version=text_version,
+        model=model,
+        task=task,
+        dimensions=dimensions,
+        product_fields=product_fields,
+        revision=revision,
+    )
 
 
 def embedding_text(
@@ -66,7 +95,6 @@ def embedding_text(
 
 
 def document_text(passage: str, contract: EmbeddingContract = CONTRACT) -> str:
-    """Render the exact text sent to the embedding API for a canonical passage."""
     if contract.model == GEMINI_2_MODEL:
         return f"{GEMINI_2_DOCUMENT_PREFIX}{passage}"
     return passage

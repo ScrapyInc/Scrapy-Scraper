@@ -31,7 +31,7 @@ class PilotProvider(Provider, Protocol):
 
 class ProviderFactory(Protocol):
     def __call__(
-        self, chain: str, settings: Settings, deadline: float, logger: Logger
+        self, chain: str, settings: Settings, deadline: float, logger: Logger, /
     ) -> PilotProvider: ...
 
 

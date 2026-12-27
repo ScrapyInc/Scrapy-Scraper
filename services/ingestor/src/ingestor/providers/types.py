@@ -75,7 +75,8 @@ class CatalogCandidate:
 
 
 class Provider(Protocol):
-    source_chain_id: str
+    @property
+    def source_chain_id(self) -> str: ...
 
     def list_branches(self) -> tuple[Branch, ...]: ...
     def iter_files(self) -> Iterator[PublishedFile]: ...
