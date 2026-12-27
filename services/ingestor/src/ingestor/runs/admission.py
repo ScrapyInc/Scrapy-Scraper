@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import TypeGuard
 from uuid import UUID
 
 from ..chains import CHAINS, DEFERRED_CHAIN_IDS
@@ -14,21 +15,23 @@ class AdmittedRun:
     chains: tuple[str, ...]
 
 
-def _opaque(value: object) -> object:
-    return value
+def _is_object_tuple(value: object) -> TypeGuard[tuple[object, ...]]:
+    return isinstance(value, tuple)
 
 
-def validate_request(chains: tuple[str, ...], origin: str) -> tuple[str, ...]:
+def validate_request(chains: object, origin: str) -> tuple[str, ...]:
     if origin not in ("MANUAL", "SCHEDULED"):
         raise AdmissionError("INVALID_RUN_ORIGIN")
     known = {chain.id for chain in CHAINS}
-    if not isinstance(_opaque(chains), tuple) or not 1 <= len(chains) <= 10:
+    if not _is_object_tuple(chains) or not 1 <= len(chains) <= 10:
         raise AdmissionError("INVALID_REQUESTED_CHAINS")
+    validated: list[str] = []
     for chain in chains:
-        if not isinstance(_opaque(chain), str) or chain not in known:
+        if not isinstance(chain, str) or chain not in known:
             raise AdmissionError("INVALID_REQUESTED_CHAINS")
-    if len(set(chains)) != len(chains):
+        validated.append(chain)
+    if len(set(validated)) != len(validated):
         raise AdmissionError("INVALID_REQUESTED_CHAINS")
-    if DEFERRED_CHAIN_IDS.intersection(chains):
+    if DEFERRED_CHAIN_IDS.intersection(validated):
         raise AdmissionError("SOURCE_DEFERRED")
-    return tuple(sorted(chains))
+    return tuple(sorted(validated))
