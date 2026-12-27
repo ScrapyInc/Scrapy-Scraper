@@ -3,11 +3,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from time import sleep
+from typing import LiteralString
 from uuid import uuid4
 
 import httpx
 import psycopg
 import pytest
+from psycopg.rows import TupleRow
 
 from ingestor.collection import ChainCollection
 from ingestor.logging import create_logger
@@ -17,15 +19,18 @@ from ingestor.repository.admission import admit_run
 from ingestor.repository.migrate import apply_migrations, load_migrations
 from ingestor.repository.ownership import claim_run, heartbeat
 from ingestor.repository.publication import PublicationError, publish_collection
-from ingestor.runs.ownership import LeaseGuard, OwnershipError
-from ingestor.xml_items import XmlCatalog, aggregate_xml_catalogs
+from ingestor.runs.ownership import LeaseGuard, OwnershipError, RunOwnership
+from ingestor.xml_items import XmlAggregation, XmlCatalog, aggregate_xml_catalogs
+from tests.helpers import must
 
 from .conftest import ROOT
 
 SOURCE_TIME = datetime(2026, 10, 29, 6, tzinfo=UTC)
 
 
-def test_supplied_keshet_item_round_trips_through_publication(publication_db):
+def test_supplied_keshet_item_round_trips_through_publication(
+    publication_db: psycopg.Connection,
+) -> None:
     from ingestor.xml_items import parse_xml_catalog
 
     branch = BranchIdentity("keshet-teamim", "001", "001")
@@ -58,7 +63,12 @@ def test_supplied_keshet_item_round_trips_through_publication(publication_db):
     )
 
 
-def collection(*codes, chain_id="victory", source_time=SOURCE_TIME, successes=1):
+def collection(
+    *codes: str,
+    chain_id: str = "victory",
+    source_time: datetime = SOURCE_TIME,
+    successes: int = 1,
+) -> ChainCollection:
     branches = tuple(BranchIdentity(chain_id, "001", str(i)) for i in range(successes))
     catalogs = tuple(
         XmlCatalog(
@@ -84,30 +94,32 @@ def collection(*codes, chain_id="victory", source_time=SOURCE_TIME, successes=1)
 
 
 @pytest.fixture
-def publication_db(migration_db):
+def publication_db(migration_db: psycopg.Connection) -> psycopg.Connection:
     apply_migrations(migration_db, load_migrations(ROOT))
     return migration_db
 
 
-def owner_for(connection, chains=("victory",)):
+def owner_for(
+    connection: psycopg.Connection, chains: tuple[str, ...] = ("victory",)
+) -> RunOwnership:
     run = admit_run(connection, chains)
-    return claim_run(connection, run.id, "12345:1")
+    return must(claim_run(connection, run.id, "12345:1"))
 
 
-def snapshot(connection):
-    return tuple(
-        connection.execute(query).fetchall()
-        for query in (
-            "SELECT * FROM public.products ORDER BY chain_id,item_code",
-            "SELECT * FROM public.chains ORDER BY id",
-            "SELECT * FROM public.refresh_run_chains ORDER BY run_id,chain_id",
-            "SELECT * FROM public.chain_leases ORDER BY chain_id",
-            "SELECT * FROM public.product_embedding_revisions ORDER BY document_id",
-        )
+def snapshot(connection: psycopg.Connection) -> tuple[list[TupleRow], ...]:
+    queries: tuple[LiteralString, ...] = (
+        "SELECT * FROM public.products ORDER BY chain_id,item_code",
+        "SELECT * FROM public.chains ORDER BY id",
+        "SELECT * FROM public.refresh_run_chains ORDER BY run_id,chain_id",
+        "SELECT * FROM public.chain_leases ORDER BY chain_id",
+        "SELECT * FROM public.product_embedding_revisions ORDER BY document_id",
     )
+    return tuple(connection.execute(query).fetchall() for query in queries)
 
 
-def test_one_branch_publication_commits_catalog_metadata_and_outcome(publication_db):
+def test_one_branch_publication_commits_catalog_metadata_and_outcome(
+    publication_db: psycopg.Connection,
+) -> None:
     owner = owner_for(publication_db)
     publication_db.execute("SET ROLE supermarket_ingestor")
     assert publish_collection(publication_db, owner, collection("001234", "other"))
@@ -128,7 +140,9 @@ def test_one_branch_publication_commits_catalog_metadata_and_outcome(publication
     assert publication_db.execute("SELECT count(*) FROM public.chain_leases").fetchone() == (0,)
 
 
-def test_success_removes_absent_products_and_preserves_other_chain(publication_db):
+def test_success_removes_absent_products_and_preserves_other_chain(
+    publication_db: psycopg.Connection,
+) -> None:
     owner = owner_for(publication_db, ("victory", "osher-ad"))
     publish_collection(publication_db, owner, collection("keep", "remove"))
     publish_collection(publication_db, owner, collection("untouched", chain_id="osher-ad"))
@@ -141,8 +155,8 @@ def test_success_removes_absent_products_and_preserves_other_chain(publication_d
 
 @pytest.mark.parametrize("no_branches", [True, False])
 def test_unpublishable_result_preserves_catalog_and_records_failed_chain(
-    publication_db, no_branches
-):
+    publication_db: psycopg.Connection, no_branches: bool
+) -> None:
     old_owner = owner_for(publication_db)
     publish_collection(publication_db, old_owner, collection("keep"))
     old = snapshot(publication_db)[:2]
@@ -155,6 +169,7 @@ def test_unpublishable_result_preserves_catalog_and_records_failed_chain(
             failed_attempt_count=9,
         )
     else:
+        assert isinstance(result.aggregation, XmlAggregation)
         result = replace(
             result, aggregation=replace(result.aggregation, products=(), conflict_count=1)
         )
@@ -172,28 +187,45 @@ def test_unpublishable_result_preserves_catalog_and_records_failed_chain(
 
 
 @pytest.mark.parametrize("fault", ["insert", "metadata", "expire_during_insert"])
-def test_mid_transaction_failures_roll_back_catalog_outcome_and_lease(publication_db, fault):
+def test_mid_transaction_failures_roll_back_catalog_outcome_and_lease(
+    publication_db: psycopg.Connection, fault: str
+) -> None:
     old_owner = owner_for(publication_db)
     publish_collection(publication_db, old_owner, collection("old"))
     owner = owner_for(publication_db)
     before = snapshot(publication_db)
     if fault == "expire_during_insert":
-        body = (
+        publication_db.execute(
+            "CREATE FUNCTION public.inject_failure() RETURNS trigger "
+            "LANGUAGE plpgsql AS $$ BEGIN "
             "UPDATE public.chain_leases SET heartbeat_at=clock_timestamp()-interval '2 hours',"
             " expires_at=clock_timestamp()-interval '1 hour' "
-            "WHERE chain_id=NEW.chain_id; RETURN NEW;"
+            "WHERE chain_id=NEW.chain_id; RETURN NEW; END $$"
+        )
+        publication_db.execute(
+            "CREATE TRIGGER inject_failure BEFORE INSERT ON public.products "
+            "FOR EACH ROW EXECUTE FUNCTION public.inject_failure()"
+        )
+    elif fault == "metadata":
+        publication_db.execute(
+            "CREATE FUNCTION public.inject_failure() RETURNS trigger "
+            "LANGUAGE plpgsql AS $$ BEGIN "
+            "RAISE EXCEPTION 'synthetic-private-database-detail'; END $$"
+        )
+        publication_db.execute(
+            "CREATE TRIGGER inject_failure BEFORE UPDATE ON public.chains "
+            "FOR EACH ROW EXECUTE FUNCTION public.inject_failure()"
         )
     else:
-        body = "RAISE EXCEPTION 'synthetic-private-database-detail';"
-    table, event = ("chains", "UPDATE") if fault == "metadata" else ("products", "INSERT")
-    publication_db.execute(
-        f"CREATE FUNCTION public.inject_failure() RETURNS trigger "
-        f"LANGUAGE plpgsql AS $$ BEGIN {body} END $$"
-    )
-    publication_db.execute(
-        f"CREATE TRIGGER inject_failure BEFORE {event} ON public.{table} "
-        "FOR EACH ROW EXECUTE FUNCTION public.inject_failure()"
-    )
+        publication_db.execute(
+            "CREATE FUNCTION public.inject_failure() RETURNS trigger "
+            "LANGUAGE plpgsql AS $$ BEGIN "
+            "RAISE EXCEPTION 'synthetic-private-database-detail'; END $$"
+        )
+        publication_db.execute(
+            "CREATE TRIGGER inject_failure BEFORE INSERT ON public.products "
+            "FOR EACH ROW EXECUTE FUNCTION public.inject_failure()"
+        )
     stream = io.StringIO()
     with pytest.raises(OwnershipError if fault == "expire_during_insert" else psycopg.Error):
         publish_collection(
@@ -208,7 +240,9 @@ def test_mid_transaction_failures_roll_back_catalog_outcome_and_lease(publicatio
 
 
 @pytest.mark.parametrize("fault", ["expired", "wrong_token", "deadline", "unauthorized"])
-def test_stale_or_unauthorized_owner_cannot_modify_catalog(publication_db, fault):
+def test_stale_or_unauthorized_owner_cannot_modify_catalog(
+    publication_db: psycopg.Connection, fault: str
+) -> None:
     owner = owner_for(publication_db)
     if fault == "expired":
         publication_db.execute(
@@ -229,7 +263,9 @@ def test_stale_or_unauthorized_owner_cannot_modify_catalog(publication_db, fault
     assert snapshot(publication_db) == before
 
 
-def test_duplicate_publication_is_rejected_without_overwriting_success(publication_db):
+def test_duplicate_publication_is_rejected_without_overwriting_success(
+    publication_db: psycopg.Connection,
+) -> None:
     owner = owner_for(publication_db)
     publish_collection(publication_db, owner, collection("original"))
     before = snapshot(publication_db)
@@ -238,7 +274,9 @@ def test_duplicate_publication_is_rejected_without_overwriting_success(publicati
     assert snapshot(publication_db) == before
 
 
-def test_old_source_watermark_is_not_replaced_with_ingestion_time(publication_db):
+def test_old_source_watermark_is_not_replaced_with_ingestion_time(
+    publication_db: psycopg.Connection,
+) -> None:
     owner = owner_for(publication_db)
     earlier = SOURCE_TIME - timedelta(days=20)
     publish_collection(
@@ -254,17 +292,22 @@ def test_old_source_watermark_is_not_replaced_with_ingestion_time(publication_db
 @pytest.mark.parametrize(
     "fault", ["duplicate", "mixed_chain", "bad_field", "missing_code", "bad_attempts"]
 )
-def test_invalid_collection_fails_without_mutation(publication_db, fault):
+def test_invalid_collection_fails_without_mutation(
+    publication_db: psycopg.Connection, fault: str
+) -> None:
     owner = owner_for(publication_db)
     result = collection("new")
+    assert isinstance(result.aggregation, XmlAggregation)
     product = result.aggregation.products[0]
     if fault == "bad_attempts":
         result = replace(result, attempted_branches=())
     else:
+        bad_field_product = replace(product)
+        object.__setattr__(bad_field_product, "fields", {**product.fields, "quantity": 60})
         products = {
             "duplicate": (product, product),
             "mixed_chain": (replace(product, chain_id="osher-ad"),),
-            "bad_field": (replace(product, fields={**product.fields, "quantity": 60}),),
+            "bad_field": (bad_field_product,),
             "missing_code": (replace(product, fields={**product.fields, "item_code": ""}),),
         }[fault]
         result = replace(result, aggregation=replace(result.aggregation, products=products))
@@ -275,7 +318,9 @@ def test_invalid_collection_fails_without_mutation(publication_db, fault):
 
 
 @pytest.mark.parametrize("new_published", [False, True])
-def test_expired_owner_cannot_overwrite_new_run(publication_db, new_published):
+def test_expired_owner_cannot_overwrite_new_run(
+    publication_db: psycopg.Connection, new_published: bool
+) -> None:
     old_owner = owner_for(publication_db)
     # Simulate a missing reservation; admission must reconcile the old run
     # before reserving the same chain for its replacement.
@@ -289,7 +334,9 @@ def test_expired_owner_cannot_overwrite_new_run(publication_db, new_published):
     assert snapshot(publication_db) == before
 
 
-def test_attempt_summary_and_logs_are_bounded_metadata_only(publication_db):
+def test_attempt_summary_and_logs_are_bounded_metadata_only(
+    publication_db: psycopg.Connection,
+) -> None:
     owner = owner_for(publication_db)
     result = collection("private-product-code")
     failed = BranchIdentity("victory", "002", "0")
@@ -314,7 +361,9 @@ def test_attempt_summary_and_logs_are_bounded_metadata_only(publication_db):
     assert "source_age_hours" in stream.getvalue()
 
 
-def test_heartbeat_survives_a_publication_that_outlives_its_lock_timeout(publication_db):
+def test_heartbeat_survives_a_publication_that_outlives_its_lock_timeout(
+    publication_db: psycopg.Connection,
+) -> None:
     """A long insert holds the lease row; the guard must retry, not lose ownership."""
     owner = owner_for(publication_db, ("victory",))
     publication_db.execute(
@@ -329,7 +378,7 @@ def test_heartbeat_survives_a_publication_that_outlives_its_lock_timeout(publica
     dsn = publication_db.info.dsn
     stream = io.StringIO()
 
-    def publish():
+    def publish() -> bool:
         with psycopg.connect(dsn, autocommit=True) as connection:
             connection.execute("SET ROLE supermarket_ingestor")
             return publish_collection(connection, owner, collection("new"))
@@ -337,7 +386,7 @@ def test_heartbeat_survives_a_publication_that_outlives_its_lock_timeout(publica
     with psycopg.connect(dsn, autocommit=True) as renewal:
         renewal.execute("SET ROLE supermarket_ingestor")
 
-        def renew():
+        def renew() -> int:
             return heartbeat(renewal, owner, lease_seconds=300)
 
         with LeaseGuard(
@@ -365,9 +414,9 @@ def test_heartbeat_survives_a_publication_that_outlives_its_lock_timeout(publica
 
 
 def test_publication_reuses_unchanged_embeddings_and_retires_other_revisions(
-    publication_db, monkeypatch
-):
-    def forbid_remote_calls(*args, **kwargs):
+    publication_db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbid_remote_calls(*_args: object, **_kwargs: object) -> object:
         pytest.fail("Publication must not call a remote embedding service")
 
     monkeypatch.setattr(httpx.Client, "send", forbid_remote_calls)
@@ -375,7 +424,7 @@ def test_publication_reuses_unchanged_embeddings_and_retires_other_revisions(
     codes = ("changed", "blank", "price", "removed")
     assert publish_collection(db, owner_for(db), collection(*codes))
 
-    def revisions():
+    def revisions() -> list[TupleRow]:
         return db.execute(
             "SELECT item_code, document_id, fingerprint, is_current, status, attempts "
             "FROM public.product_embedding_revisions ORDER BY document_id"
@@ -388,6 +437,7 @@ def test_publication_reuses_unchanged_embeddings_and_retires_other_revisions(
     assert len({row[2] for row in before.values()}) == 1
 
     refreshed = collection("changed", "blank", "price")
+    assert isinstance(refreshed.aggregation, XmlAggregation)
     updates = {
         "changed": {"item_name": "New name"},
         "blank": {"item_name": "  "},
@@ -412,12 +462,15 @@ def test_publication_reuses_unchanged_embeddings_and_retires_other_revisions(
     ).fetchone() == ("19.90",)
 
 
-def test_publication_applies_the_active_contract_to_every_product(publication_db):
+def test_publication_applies_the_active_contract_to_every_product(
+    publication_db: psycopg.Connection,
+) -> None:
     from ingestor.embeddings.text import CONTRACT
     from ingestor.repository.embeddings import enroll_matching_page
 
     db = publication_db
     initial = collection("milk", "bread")
+    assert isinstance(initial.aggregation, XmlAggregation)
     bread, milk = (
         replace(product, fields=product.fields | {"item_name": product.item_code})
         for product in initial.aggregation.products
@@ -460,7 +513,9 @@ def test_publication_applies_the_active_contract_to_every_product(publication_db
     ).fetchall() == [("bread", "ready", None), ("milk", "pending", None)]
 
 
-def test_republishing_under_one_contract_keeps_unchanged_revisions(publication_db):
+def test_republishing_under_one_contract_keeps_unchanged_revisions(
+    publication_db: psycopg.Connection,
+) -> None:
     db = publication_db
     owner = owner_for(db)
     assert publish_collection(db, owner, collection("same", "stable"))
@@ -478,7 +533,9 @@ def test_republishing_under_one_contract_keeps_unchanged_revisions(publication_d
     assert after == before
 
 
-def test_republishing_with_changed_dimensions_replaces_revisions(publication_db):
+def test_republishing_with_changed_dimensions_replaces_revisions(
+    publication_db: psycopg.Connection,
+) -> None:
     from ingestor.embeddings.text import CONTRACT
 
     db = publication_db

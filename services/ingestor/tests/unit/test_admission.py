@@ -15,14 +15,16 @@ from ingestor.runs.admission import AdmissionError, validate_request
         (("victory",), "unsafe text", "INVALID_RUN_ORIGIN"),
     ],
 )
-def test_request_validation_returns_only_static_diagnostics(chains, origin, code):
+def test_request_validation_returns_only_static_diagnostics(
+    chains: object, origin: str, code: str
+) -> None:
     with pytest.raises(AdmissionError, match=f"^{code}$"):
         validate_request(chains, origin)
 
 
-def test_request_order_is_canonical():
+def test_request_order_is_canonical() -> None:
     assert validate_request(("victory", "osher-ad"), "SCHEDULED") == ("osher-ad", "victory")
 
 
-def test_recovered_shufersal_source_is_admitted():
+def test_recovered_shufersal_source_is_admitted() -> None:
     assert validate_request(("shufersal",), "MANUAL") == ("shufersal",)

@@ -1,22 +1,33 @@
-"""Ownership evidence and a fail-closed background heartbeat."""
-
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Event, Thread
 from time import monotonic, sleep
+from typing import Self
 from uuid import UUID
+
+import psycopg
 
 from ..logging.types import Logger
 
 
 class OwnershipError(Exception):
-    """Static coordination diagnostic, safe to expose without driver details."""
+    pass
 
 
 class TransientOwnershipError(OwnershipError):
-    """Renewal was blocked by contention; ownership may still be valid."""
+    pass
+
+
+_HEARTBEAT_ERRORS = (
+    OwnershipError,
+    psycopg.Error,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,17 +39,6 @@ class RunOwnership:
 
 
 class LeaseGuard:
-    """Check before external work and publication; SQL fencing remains mandatory.
-
-    The renewal callback must use a dedicated connection with bounded database
-    timeouts. Shutdown waits at most five seconds; Python cannot forcibly cancel
-    blocked provider/database calls. Worker wiring must close/cancel those calls.
-
-    A renewal that raises :class:`TransientOwnershipError` is retried instead of
-    being treated as ownership loss. Retention stops only once the renewed lease
-    could have expired; publication fencing still rejects an expired lease.
-    """
-
     def __init__(
         self,
         renew: Callable[[], object],
@@ -95,7 +95,7 @@ class LeaseGuard:
                     raise OwnershipError("HEARTBEAT_FAILED") from None
                 self._log_contended(error, remaining)
                 self._pause(min(self._retry, remaining))
-            except Exception as error:
+            except _HEARTBEAT_ERRORS as error:
                 self._lost.set()
                 self._log_failure(error)
                 raise OwnershipError("HEARTBEAT_FAILED") from None
@@ -104,7 +104,6 @@ class LeaseGuard:
         self._thread.start()
 
     def _pulse(self) -> bool:
-        """Renew once; return false only when ownership can no longer be valid."""
         try:
             self.check()
             self._renew()
@@ -112,7 +111,6 @@ class LeaseGuard:
             if not self._stop.is_set():
                 self.check()
             self._contended = False
-            return True
         except TransientOwnershipError as error:
             if self._stop.is_set():
                 return True
@@ -125,13 +123,15 @@ class LeaseGuard:
             self._contended = False
             self._log_failure(error)
             return False
-        except Exception as error:
+        except _HEARTBEAT_ERRORS as error:
             if self._stop.is_set():
                 return True
             self._lost.set()
             self._contended = False
             self._log_failure(error)
             return False
+        else:
+            return True
 
     def _run(self) -> None:
         while not self._stop.wait(self._retry if self._contended else self._interval):
@@ -172,9 +172,9 @@ class LeaseGuard:
         if self._thread is not None:
             self._thread.join(timeout=5)
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         self.start()
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, *_args: object) -> None:
         self.close()

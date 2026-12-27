@@ -1,8 +1,8 @@
-"""Sanitized failures shared by the embedding service adapters."""
-
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from math import isfinite
+from typing import TypeGuard
 
 import httpx
 
@@ -16,12 +16,20 @@ class RemoteError(Exception):
         retry_after: float = 0,
         http_status: int | None = None,
         transport_error: str | None = None,
-    ):
+    ) -> None:
         super().__init__(code)
         self.kind = kind
         self.retry_after = retry_after
         self.http_status = http_status
         self.transport_error = transport_error
+
+
+def _is_dict(value: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(value, dict)
+
+
+def _is_str_dict(value: object) -> TypeGuard[dict[str, object]]:
+    return _is_dict(value) and all(isinstance(key, str) for key in value)
 
 
 def retry_after_seconds(value: str) -> float:
@@ -40,13 +48,11 @@ def retry_after_seconds(value: str) -> float:
 def _body_excerpt(response: httpx.Response) -> str:
     try:
         return response.content[:8192].decode("utf-8", errors="ignore")
-    except Exception:
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError, TypeError):
         return ""
 
 
 def _has_api_key_invalid(response: httpx.Response) -> bool:
-    # Google reports a rejected key as HTTP 400 with reason API_KEY_INVALID.
-    # Only the reason marker is inspected; the body itself is never propagated.
     return "API_KEY_INVALID" in _body_excerpt(response)
 
 
@@ -54,9 +60,9 @@ def _post(
     client: httpx.Client,
     url: str,
     headers: dict[str, str],
-    payload: dict,
+    payload: Mapping[str, object],
     service: str,
-) -> dict:
+) -> dict[str, object]:
     try:
         response = client.post(url, headers=headers, json=payload)
     except httpx.HTTPError as error:
@@ -76,19 +82,29 @@ def _post(
         raise RemoteError(f"{service}_HTTP_STATUS", kind="pause", http_status=status)
 
     try:
-        data = response.json()
+        data: object = response.json()
     except (ValueError, RecursionError):
         raise RemoteError(f"{service}_RESPONSE_INVALID") from None
-    if not isinstance(data, dict):
+    if not _is_str_dict(data):
         raise RemoteError(f"{service}_RESPONSE_INVALID")
     return data
 
 
-def post_json(client: httpx.Client, url: str, token: str, payload: dict, service: str) -> dict:
+def post_json(
+    client: httpx.Client,
+    url: str,
+    token: str,
+    payload: Mapping[str, object],
+    service: str,
+) -> dict[str, object]:
     return _post(client, url, {"Authorization": f"Bearer {token}"}, payload, service)
 
 
 def post_json_api_key(
-    client: httpx.Client, url: str, api_key: str, payload: dict, service: str
-) -> dict:
+    client: httpx.Client,
+    url: str,
+    api_key: str,
+    payload: Mapping[str, object],
+    service: str,
+) -> dict[str, object]:
     return _post(client, url, {"x-goog-api-key": api_key}, payload, service)

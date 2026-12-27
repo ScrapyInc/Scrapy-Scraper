@@ -1,5 +1,3 @@
-"""Stable chain identities, independent of unverified provider mappings."""
-
 from dataclasses import dataclass
 
 DEFERRED_CHAIN_IDS = frozenset({"carrefour"})

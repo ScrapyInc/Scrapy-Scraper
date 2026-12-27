@@ -7,18 +7,21 @@ import pytest
 
 from ingestor.repository.migrate import apply_migrations, load_migrations
 from ingestor.repository.publication import publish_collection
+from tests.helpers import must
 
 from .conftest import ROOT
 from .test_publication import collection, owner_for
 
 
 @pytest.fixture
-def publication_db(migration_db):
+def publication_db(migration_db: psycopg.Connection) -> psycopg.Connection:
     apply_migrations(migration_db, load_migrations(ROOT))
     return migration_db
 
 
-def test_readers_see_complete_catalog_and_one_snapshot_across_commit(publication_db):
+def test_readers_see_complete_catalog_and_one_snapshot_across_commit(
+    publication_db: psycopg.Connection,
+) -> None:
     old_owner = owner_for(publication_db)
     publish_collection(publication_db, old_owner, collection("old-a", "old-b"))
     owner = owner_for(publication_db)
@@ -31,9 +34,9 @@ def test_readers_see_complete_catalog_and_one_snapshot_across_commit(publication
         "FOR EACH ROW EXECUTE FUNCTION public.pause_insert()"
     )
     publication_db.execute("SELECT pg_advisory_lock(1397900114,1)")
-    writer_pid = Queue()
+    writer_pid: Queue[int] = Queue()
 
-    def publish():
+    def publish() -> bool:
         with psycopg.connect(publication_db.info.dsn, autocommit=True) as writer:
             writer.execute("SET ROLE supermarket_ingestor")
             writer_pid.put(writer.info.backend_pid)
@@ -49,11 +52,13 @@ def test_readers_see_complete_catalog_and_one_snapshot_across_commit(publication
         try:
             pid = writer_pid.get(timeout=5)
             deadline = monotonic() + 5
-            while not publication_db.execute(
-                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=%s "
-                "AND locktype='advisory' AND NOT granted)",
-                (pid,),
-            ).fetchone()[0]:
+            while not must(
+                publication_db.execute(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=%s "
+                    "AND locktype='advisory' AND NOT granted)",
+                    (pid,),
+                ).fetchone()
+            )[0]:
                 assert monotonic() < deadline, "Writer did not reach paused replacement"
                 sleep(0.01)
             with psycopg.connect(publication_db.info.dsn, autocommit=True) as reader:

@@ -1,12 +1,16 @@
+from collections.abc import Sequence
 from pathlib import Path
-from uuid import uuid4
+from typing import LiteralString
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 from psycopg import sql
 
+from tests.helpers import must
 
-def seed_run(db):
+
+def seed_run(db: psycopg.Connection) -> UUID:
     run_id = uuid4()
     db.execute(
         "INSERT INTO public.refresh_runs(id, origin, requested_chains) VALUES (%s, 'MANUAL', %s)",
@@ -19,7 +23,14 @@ def seed_run(db):
     return run_id
 
 
-def insert_product(db, run_id, *, code="001234", price="10.9000", sample_count=1):
+def insert_product(
+    db: psycopg.Connection,
+    run_id: UUID,
+    *,
+    code: str = "001234",
+    price: str = "10.9000",
+    sample_count: int = 1,
+) -> None:
     db.execute(
         "INSERT INTO public.products(chain_id,item_code,item_name,item_price,b_is_weighted,"
         "sample_count,run_id,country_code) VALUES ('rami-levy',%s,'Example',%s,'0',%s,%s,'IL')",
@@ -27,7 +38,7 @@ def insert_product(db, run_id, *, code="001234", price="10.9000", sample_count=1
     )
 
 
-def test_domain_tables_and_ten_chains_are_seeded_with_one_deferred(db):
+def test_domain_tables_and_ten_chains_are_seeded_with_one_deferred(db: psycopg.Connection) -> None:
     tables = db.execute("SELECT tablename FROM pg_tables WHERE schemaname='public'").fetchall()
     assert {row[0] for row in tables} == {
         "chains",
@@ -44,7 +55,9 @@ def test_domain_tables_and_ten_chains_are_seeded_with_one_deferred(db):
     assert {name for name, enabled in chains if not enabled} == {"carrefour"}
 
 
-def test_exact_codes_preserve_leading_zeros_and_required_indexes_exist(db):
+def test_exact_codes_preserve_leading_zeros_and_required_indexes_exist(
+    db: psycopg.Connection,
+) -> None:
     run_id = seed_run(db)
     insert_product(db, run_id, code="001")
     insert_product(db, run_id, code="1")
@@ -63,35 +76,39 @@ def test_exact_codes_preserve_leading_zeros_and_required_indexes_exist(db):
 
 
 @pytest.mark.parametrize("price", ["0", "-1", "NaN", "Infinity", "10000000000"])
-def test_unusual_source_price_text_is_stored_without_filtering(db, price):
+def test_unusual_source_price_text_is_stored_without_filtering(
+    db: psycopg.Connection, price: str
+) -> None:
     run_id = seed_run(db)
     insert_product(db, run_id, price=price)
     assert db.execute("SELECT item_price FROM public.products").fetchone() == (price,)
 
 
 @pytest.mark.parametrize("count", [0, 4])
-def test_database_enforces_one_to_three_observations(db, count):
+def test_database_enforces_one_to_three_observations(db: psycopg.Connection, count: int) -> None:
     run_id = seed_run(db)
     with pytest.raises(psycopg.errors.CheckViolation):
         with db.transaction():
             insert_product(db, run_id, sample_count=count)
 
 
-def test_current_products_prevent_pruning_their_publication_run(db):
+def test_current_products_prevent_pruning_their_publication_run(db: psycopg.Connection) -> None:
     run_id = seed_run(db)
     insert_product(db, run_id)
     with pytest.raises(psycopg.errors.ForeignKeyViolation):
         with db.transaction():
             db.execute("DELETE FROM public.refresh_runs WHERE id=%s", (run_id,))
-    assert db.execute("SELECT count(*) FROM public.products").fetchone()[0] == 1
+    assert must(db.execute("SELECT count(*) FROM public.products").fetchone())[0] == 1
 
 
 @pytest.mark.parametrize(
     "role", ["supermarket_search", "supermarket_control", "supermarket_ingestor"]
 )
-def test_runtime_roles_cannot_create_schema_objects_or_escalate(db, role):
+def test_runtime_roles_cannot_create_schema_objects_or_escalate(
+    db: psycopg.Connection, role: str
+) -> None:
     db.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(role)))
-    assert db.execute("SELECT current_user").fetchone()[0] == role
+    assert must(db.execute("SELECT current_user").fetchone())[0] == role
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         with db.transaction():
             db.execute("CREATE TABLE public.unauthorized(id integer)")
@@ -100,49 +117,62 @@ def test_runtime_roles_cannot_create_schema_objects_or_escalate(db, role):
             db.execute("CREATE ROLE unauthorized LOGIN SUPERUSER")
 
 
-def test_search_role_can_only_read_catalogs(db):
+def test_search_role_can_only_read_catalogs(db: psycopg.Connection) -> None:
     insert_product(db, seed_run(db))
     db.execute("SET LOCAL ROLE supermarket_search")
-    assert db.execute("SELECT count(*) FROM public.products").fetchone()[0] == 1
-    for statement in ("DELETE FROM public.products", "SELECT * FROM public.refresh_runs"):
+    assert must(db.execute("SELECT count(*) FROM public.products").fetchone())[0] == 1
+    statements: tuple[LiteralString, ...] = (
+        "DELETE FROM public.products",
+        "SELECT * FROM public.refresh_runs",
+    )
+    for statement in statements:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             with db.transaction():
                 db.execute(statement)
 
 
-def test_control_role_cannot_read_or_write_catalog_prices(db):
+def test_control_role_cannot_read_or_write_catalog_prices(db: psycopg.Connection) -> None:
     seed_run(db)
     db.execute("SET LOCAL ROLE supermarket_control")
-    assert db.execute("SELECT count(*) FROM public.refresh_runs").fetchone()[0] == 1
-    for statement in ("SELECT * FROM public.products", "DELETE FROM public.products"):
+    assert must(db.execute("SELECT count(*) FROM public.refresh_runs").fetchone())[0] == 1
+    statements: tuple[LiteralString, ...] = (
+        "SELECT * FROM public.products",
+        "DELETE FROM public.products",
+    )
+    for statement in statements:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             with db.transaction():
                 db.execute(statement)
 
 
-def test_public_has_no_table_privileges(db):
+def test_public_has_no_table_privileges(db: psycopg.Connection) -> None:
     privileges = db.execute("""SELECT privilege_type FROM pg_class,
         LATERAL aclexplode(relacl)
         WHERE oid='public.products'::regclass AND grantee=0""").fetchall()
     assert privileges == []
 
 
-def test_writer_can_publish_rows_but_cannot_change_enabled_chains_or_truncate(db):
+def test_writer_can_publish_rows_but_cannot_change_enabled_chains_or_truncate(
+    db: psycopg.Connection,
+) -> None:
     run_id = seed_run(db)
     db.execute("SET LOCAL ROLE supermarket_ingestor")
     insert_product(db, run_id)
     db.execute("UPDATE public.chains SET product_count=1 WHERE id='rami-levy'")
-    for statement in (
+    statements: tuple[LiteralString, ...] = (
         "UPDATE public.chains SET enabled=true",
         "TRUNCATE public.products",
-    ):
+    )
+    for statement in statements:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             with db.transaction():
                 db.execute(statement)
 
 
 @pytest.mark.parametrize("chains", [[], ["unknown"], ["rami-levy", "rami-levy"], [None]])
-def test_control_admission_rejects_invalid_chain_sets_at_the_database_boundary(db, chains):
+def test_control_admission_rejects_invalid_chain_sets_at_the_database_boundary(
+    db: psycopg.Connection, chains: Sequence[str | None]
+) -> None:
     db.execute("SET LOCAL ROLE supermarket_control")
     with pytest.raises(psycopg.errors.CheckViolation):
         with db.transaction():
@@ -153,7 +183,7 @@ def test_control_admission_rejects_invalid_chain_sets_at_the_database_boundary(d
             )
 
 
-def test_optional_quantity_unit_values_are_independent_source_text(db):
+def test_optional_quantity_unit_values_are_independent_source_text(db: psycopg.Connection) -> None:
     run_id = seed_run(db)
     insert_product(db, run_id)
     db.execute("UPDATE public.products SET quantity='60.00',unit_qty='',qty_in_package='12'")
@@ -162,7 +192,9 @@ def test_optional_quantity_unit_values_are_independent_source_text(db):
     ).fetchone() == ("60.00", "", "12")
 
 
-def test_supabase_style_anonymous_default_grants_are_removed(unmigrated_db):
+def test_supabase_style_anonymous_default_grants_are_removed(
+    unmigrated_db: psycopg.Connection,
+) -> None:
     root = Path(__file__).resolve().parents[4]
     db = unmigrated_db
     for role in ("anon", "authenticated"):
@@ -173,10 +205,12 @@ def test_supabase_style_anonymous_default_grants_are_removed(unmigrated_db):
     )
     db.execute("""ALTER DEFAULT PRIVILEGES IN SCHEMA supermarket
         GRANT ALL ON TABLES TO anon, authenticated""")
-    db.execute((root / "db/migrations/001_ingestion.sql").read_text(encoding="utf-8"))
-    db.execute((root / "db/migrations/002_public_schema.sql").read_text(encoding="utf-8"))
-    db.execute((root / "db/migrations/003_xml_item_fields.sql").read_text(encoding="utf-8"))
+    db.execute((root / "db/migrations/001_ingestion.sql").read_bytes(), prepare=False)
+    db.execute((root / "db/migrations/002_public_schema.sql").read_bytes(), prepare=False)
+    db.execute((root / "db/migrations/003_xml_item_fields.sql").read_bytes(), prepare=False)
     for role in ("anon", "authenticated"):
-        assert not db.execute(
-            "SELECT has_table_privilege(%s,'public.products','SELECT')", (role,)
-        ).fetchone()[0]
+        assert not must(
+            db.execute(
+                "SELECT has_table_privilege(%s,'public.products','SELECT')", (role,)
+            ).fetchone()
+        )[0]

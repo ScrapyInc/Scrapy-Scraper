@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -12,15 +13,24 @@ from ingestor.providers.types import (
     FileKind,
     PublishedFile,
 )
+from tests.helpers import naive_datetime
 
 NOW = datetime(2026, 10, 30, 6, tzinfo=UTC)
 
 
-def branch(store="001", subchain="001", kind=BranchKind.PHYSICAL_GROCERY):
+def branch(
+    store: str = "001", subchain: str = "001", kind: BranchKind = BranchKind.PHYSICAL_GROCERY
+) -> Branch:
     return Branch(BranchIdentity("rami-levy", subchain, store), kind)
 
 
-def file(branch, *, published=NOW, kind=FileKind.PRICE_FULL, suffix="060000"):
+def file(
+    branch: Branch,
+    *,
+    published: datetime | None = NOW,
+    kind: FileKind = FileKind.PRICE_FULL,
+    suffix: str = "060000",
+) -> PublishedFile:
     return PublishedFile(
         branch.identity,
         kind,
@@ -30,7 +40,7 @@ def file(branch, *, published=NOW, kind=FileKind.PRICE_FULL, suffix="060000"):
     )
 
 
-def test_latest_full_files_are_selected_after_consuming_all_pages():
+def test_latest_full_files_are_selected_after_consuming_all_pages() -> None:
     a = branch()
     old, new = file(a, published=NOW - timedelta(days=1)), file(a, suffix="070000")
     pages = iter([old, file(a, kind=FileKind.PRICE, published=NOW + timedelta(hours=1)), new])
@@ -39,7 +49,7 @@ def test_latest_full_files_are_selected_after_consuming_all_pages():
     assert result[0].file is new
 
 
-def test_same_store_number_in_different_subchains_stays_distinct():
+def test_same_store_number_in_different_subchains_stays_distinct() -> None:
     a, b = branch(subchain="001"), branch(subchain="002")
     result = select_catalogs((a, b), (file(a), file(b)), chain_id="rami-levy")
     assert {candidate.branch.identity for candidate in result} == {a.identity, b.identity}
@@ -48,22 +58,22 @@ def test_same_store_number_in_different_subchains_stays_distinct():
 @pytest.mark.parametrize(
     "kind", [BranchKind.ONLINE_ONLY, BranchKind.PHARMACY_ONLY, BranchKind.UNKNOWN]
 )
-def test_ineligible_or_unverified_branches_are_not_guessed_as_physical(kind):
+def test_ineligible_or_unverified_branches_are_not_guessed_as_physical(kind: BranchKind) -> None:
     a = branch(kind=kind)
     assert select_catalogs((a,), (file(a),), chain_id="rami-levy") == ()
 
 
-def test_missing_timestamp_is_an_attemptable_failure_not_an_older_file_fallback():
+def test_missing_timestamp_is_an_attemptable_failure_not_an_older_file_fallback() -> None:
     a = branch()
     result = select_catalogs((a,), (file(a), file(a, published=None)), chain_id="rami-levy")
     assert result[0].file is None
     assert result[0].metadata_error_code == "MISSING_SOURCE_TIME"
 
 
-def test_partial_pagination_cannot_return_an_incomplete_sampling_roster():
+def test_partial_pagination_cannot_return_an_incomplete_sampling_roster() -> None:
     a = branch()
 
-    def incomplete():
+    def incomplete() -> Iterator[PublishedFile]:
         yield file(a)
         raise SourceError("TIME_LIMIT")
 
@@ -71,22 +81,22 @@ def test_partial_pagination_cannot_return_an_incomplete_sampling_roster():
         select_catalogs((a,), incomplete(), chain_id="rami-levy")
 
 
-def test_conflicting_branch_classification_fails_closed():
+def test_conflicting_branch_classification_fails_closed() -> None:
     a, conflicting = branch(), branch(kind=BranchKind.ONLINE_ONLY)
     with pytest.raises(SourceError, match="AMBIGUOUS_BRANCH"):
         select_catalogs((a, conflicting), (file(a),), chain_id="rami-levy")
 
 
-def test_signed_source_url_is_not_in_reference_representation():
+def test_signed_source_url_is_not_in_reference_representation() -> None:
     assert "synthetic-secret" not in repr(file(branch()))
 
 
-def test_naive_listing_timestamp_cannot_cross_provider_boundary():
+def test_naive_listing_timestamp_cannot_cross_provider_boundary() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
-        file(branch(), published=datetime(2026, 10, 30, 6))
+        file(branch(), published=naive_datetime(2026, 10, 30, 6))
 
 
-def test_candidate_requires_exactly_one_reference_or_metadata_failure():
+def test_candidate_requires_exactly_one_reference_or_metadata_failure() -> None:
     a = branch()
     with pytest.raises(ValueError):
         CatalogCandidate(a, None)

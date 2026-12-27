@@ -1,13 +1,15 @@
+from collections.abc import Mapping
 from datetime import UTC, datetime
 
 import pytest
 
 from ingestor.providers.roster import parse_filename, parse_roster
 from ingestor.providers.stream import SourceError
-from ingestor.providers.types import BranchKind, FileKind
+from ingestor.providers.types import Branch, BranchKind, FileKind
+from tests.helpers import must
 
 
-def roster(stores, sub="001"):
+def roster(stores: str, sub: str = "001") -> bytes:
     return (
         f"<Root><ChainId>7290058140886</ChainId><SubChains><SubChain>"
         f"<SubChainId>{sub}</SubChainId><Stores>{stores}</Stores>"
@@ -15,15 +17,20 @@ def roster(stores, sub="001"):
     ).encode()
 
 
-def store(code="001", kind="1", extra=""):
+def store(code: str = "001", kind: str = "1", extra: str = "") -> str:
     return f"<Store><StoreId>{code}</StoreId><StoreType>{kind}</StoreType>{extra}</Store>"
 
 
-def parse(xml, **kwargs):
-    return parse_roster(xml, chain_id="rami-levy", source_chain_id="7290058140886", **kwargs)
+def parse(xml: bytes, *, subchain_aliases: Mapping[str, str] | None = None) -> tuple[Branch, ...]:
+    return parse_roster(
+        xml,
+        chain_id="rami-levy",
+        source_chain_id="7290058140886",
+        subchain_aliases=subchain_aliases,
+    )
 
 
-def test_numeric_types_include_physical_and_combined_but_exclude_online_unknown():
+def test_numeric_types_include_physical_and_combined_but_exclude_online_unknown() -> None:
     branches = parse(
         roster("".join(store(str(i), kind) for i, kind in enumerate(("1", "2", "3", "", "9"))))
     )
@@ -37,7 +44,7 @@ def test_numeric_types_include_physical_and_combined_but_exclude_online_unknown(
     assert branches[0].identity.subchain_id == "001"
 
 
-def test_documented_subchain_alias_is_explicit_and_cannot_merge_two_branches():
+def test_documented_subchain_alias_is_explicit_and_cannot_merge_two_branches() -> None:
     assert parse(roster(store()), subchain_aliases={"1": "000"})[0].identity.subchain_id == "000"
     xml = (
         "<Root><ChainId>7290058140886</ChainId><Stores>"
@@ -62,12 +69,12 @@ def test_documented_subchain_alias_is_explicit_and_cannot_merge_two_branches():
         roster(""),
     ],
 )
-def test_ambiguous_unsafe_incomplete_rosters_fail_as_a_whole(xml):
+def test_ambiguous_unsafe_incomplete_rosters_fail_as_a_whole(xml: bytes) -> None:
     with pytest.raises(SourceError):
         parse(xml)
 
 
-def test_flat_case_insensitive_namespaced_utf16_roster():
+def test_flat_case_insensitive_namespaced_utf16_roster() -> None:
     xml = (
         '<Root xmlns="urn:test"><CHAINID>7290058140886</CHAINID><STORES><STORE>'
         "<STOREID>001</STOREID><SUBCHAINID>002</SUBCHAINID><STORETYPE>1</STORETYPE>"
@@ -84,19 +91,21 @@ def test_flat_case_insensitive_namespaced_utf16_roster():
         ("001-007-20261331-063000", "001", "007", None),
     ],
 )
-def test_price_filename_identity_and_true_israel_publication_time(suffix, sub, store_id, expected):
-    ref = parse_filename(f"PriceFull7290058140886-{suffix}.gz")
+def test_price_filename_identity_and_true_israel_publication_time(
+    suffix: str, sub: str | None, store_id: str, expected: datetime | None
+) -> None:
+    ref = must(parse_filename(f"PriceFull7290058140886-{suffix}.gz"))
     assert (ref.subchain_id, ref.store_id, ref.published_at) == (sub, store_id, expected)
 
 
-def test_fourteen_digit_store_filename_and_duplicated_time():
-    ref = parse_filename("Stores7290696200003-000-20261031060100-060100.gz")
+def test_fourteen_digit_store_filename_and_duplicated_time() -> None:
+    ref = must(parse_filename("Stores7290696200003-000-20261031060100-060100.gz"))
     assert ref.published_at == datetime(2026, 10, 31, 4, 1, tzinfo=UTC)
     assert parse_filename("Price7290058140886-001-007-20261031-060000.gz") is None
     assert parse_filename("PriceFull7290058140886-../file.gz") is None
 
 
-def test_shufersal_stores_filename_uses_its_date_without_inventing_a_time():
+def test_shufersal_stores_filename_uses_its_date_without_inventing_a_time() -> None:
     ref = parse_filename("Stores7290027600007-000-20261101-020.gz")
     assert ref is not None
     assert (ref.kind, ref.source_chain_id, ref.subchain_id, ref.store_id) == (
@@ -109,7 +118,7 @@ def test_shufersal_stores_filename_uses_its_date_without_inventing_a_time():
     assert parse_filename("PriceFull7290027600007-001-001-20261101-032630.gz") is not None
 
 
-def test_catalog_accepts_branch_padding_only_and_keeps_exact_product_code():
+def test_catalog_accepts_branch_padding_only_and_keeps_exact_product_code() -> None:
     from ingestor.parsing import parse_catalog
     from ingestor.providers.types import BranchIdentity
 

@@ -1,63 +1,117 @@
-import json
 import signal
-from contextlib import closing
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Barrier, Event, Lock
-from unittest.mock import Mock
+from uuid import UUID
 
 import httpx
 import psycopg
 import pytest
 from psycopg.errors import InsufficientPrivilege
+from psycopg.rows import TupleRow
 
 from ingestor.cli import main
 from ingestor.embeddings import worker
 from ingestor.embeddings.client import GeminiEmbedder, Vectors
 from ingestor.embeddings.remote import RemoteError
-from ingestor.embeddings.text import CONTRACT, document_text
+from ingestor.embeddings.text import CONTRACT, EmbeddingContract, document_text
 from ingestor.embeddings.vector_store import ZillizVectorStore
 from ingestor.logging import create_logger
 from ingestor.repository import embeddings
 from ingestor.repository.admission import admit_run
-from ingestor.repository.embeddings import claim_due, enroll_pilot, reconcile
+from ingestor.repository.embeddings import (
+    ClaimedEmbedding,
+    claim_due,
+    enroll_pilot,
+    reconcile,
+)
 from ingestor.repository.migrate import apply_migrations, load_migrations, rollback_migration
+from tests.helpers import as_dict, as_list, dict_field, int_field, json_dict, must, str_field
 
 ROOT = Path(__file__).resolve().parents[4]
 
 
 class _Capture:
-    def __init__(self):
-        self.records = []
+    def __init__(self) -> None:
+        self.records: list[Mapping[str, object]] = []
 
-    def write(self, record):
+    def write(self, record: Mapping[str, object]) -> None:
         self.records.append(record)
 
-    def flush(self):
+    def flush(self) -> None:
         pass
 
 
 class _Clock:
-    def __init__(self):
-        self.now = 0
-        self.sleeps = []
+    def __init__(self) -> None:
+        self.now: float = 0.0
+        self.sleeps: list[float] = []
 
-    def monotonic(self):
+    def monotonic(self) -> float:
         return self.now
 
-    def sleep(self, seconds):
+    def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.now += seconds
 
 
-def _run_backfill(db, *args):
+class _StubEmbedder(GeminiEmbedder):
+    def __init__(
+        self,
+        handler: Callable[[Sequence[str], EmbeddingContract], tuple[Vectors, ...]] | None = None,
+    ) -> None:
+        self._handler = handler
+        self.calls: list[tuple[Sequence[str], EmbeddingContract]] = []
+
+    def embed_batch(
+        self, passages: Sequence[str], contract: EmbeddingContract = CONTRACT
+    ) -> tuple[Vectors, ...]:
+        self.calls.append((passages, contract))
+        if self._handler is not None:
+            return self._handler(passages, contract)
+        return (Vectors((1.0,)),) * len(passages)
+
+
+type _UpsertEntry = tuple[int, str, Vectors | Sequence[float]]
+
+
+class _StubVectorStore(ZillizVectorStore):
+    def __init__(
+        self,
+        *,
+        on_validate: Callable[[], None] | None = None,
+        on_upsert: Callable[[Sequence[_UpsertEntry]], None] | None = None,
+    ) -> None:
+        self._on_validate = on_validate
+        self._on_upsert = on_upsert
+        self.validate_calls = 0
+        self.delete_calls: list[int] = []
+        self.upsert_calls: list[list[_UpsertEntry]] = []
+
+    def validate_schema(self) -> None:
+        self.validate_calls += 1
+        if self._on_validate is not None:
+            self._on_validate()
+
+    def upsert_batch(self, entries: Sequence[_UpsertEntry]) -> None:
+        batch = list(entries)
+        self.upsert_calls.append(batch)
+        if self._on_upsert is not None:
+            self._on_upsert(batch)
+
+    def delete(self, document_id: int) -> None:
+        self.delete_calls.append(document_id)
+
+
+def _run_backfill(db: psycopg.Connection, *args: str) -> tuple[int, list[Mapping[str, object]]]:
     capture = _Capture()
 
-    def connect():
+    def connect() -> psycopg.Connection:
         connection = psycopg.connect(db.info.dsn, autocommit=True)
         connection.execute("SET ROLE supermarket_ingestor")
-        return closing(connection)
+        return connection
 
     code = main(
         ["embeddings-backfill", *args],
@@ -68,13 +122,13 @@ def _run_backfill(db, *args):
     return code, capture.records
 
 
-def _backfill_finished(records):
+def _backfill_finished(records: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
     return next(
         record for record in reversed(records) if record["event"] == "embeddings.backfill_finished"
     )
 
 
-def _seed_products(db, chain_codes):
+def _seed_products(db: psycopg.Connection, chain_codes: Mapping[str, Sequence[str]]) -> None:
     run = admit_run(db, tuple(chain_codes))
     for chain, codes in chain_codes.items():
         for code in codes:
@@ -86,7 +140,7 @@ def _seed_products(db, chain_codes):
             )
 
 
-def _expire_claims(db, *document_ids):
+def _expire_claims(db: psycopg.Connection, *document_ids: int) -> None:
     db.execute(
         "UPDATE public.product_embedding_revisions "
         "SET lease_expires_at=clock_timestamp() - interval '1 second' "
@@ -95,7 +149,9 @@ def _expire_claims(db, *document_ids):
     )
 
 
-def test_cleanup_migration_only_allows_worker_to_remove_safe_retired_revisions(migration_db):
+def test_cleanup_migration_only_allows_worker_to_remove_safe_retired_revisions(
+    migration_db: psycopg.Connection,
+) -> None:
     db = migration_db
     migrations = load_migrations(ROOT)
     apply_migrations(db, migrations[:8])
@@ -112,12 +168,13 @@ def test_cleanup_migration_only_allows_worker_to_remove_safe_retired_revisions(m
         "('victory','02','Uncertain',repeat('0',64),false,'pending'),"
         "('victory','01','Milk',repeat('0',64),true,'ready')"
     )
-    retired, uncertain, current = [
-        row[0]
-        for row in db.execute(
-            "SELECT document_id FROM public.product_embedding_revisions ORDER BY document_id"
-        )
-    ]
+    ids: list[int] = []
+    for row in db.execute(
+        "SELECT document_id FROM public.product_embedding_revisions ORDER BY document_id"
+    ):
+        assert type(row[0]) is int
+        ids.append(row[0])
+    retired, uncertain, current = ids
     assert apply_migrations(db, migrations[:9]) == ("009",)
     db.execute(
         "UPDATE public.product_embedding_revisions SET vector_write_unresolved=true "
@@ -160,7 +217,9 @@ def test_cleanup_migration_only_allows_worker_to_remove_safe_retired_revisions(m
     ]
 
 
-def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
+def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(
+    migration_db: psycopg.Connection,
+) -> None:
     db = migration_db
     apply_migrations(db, load_migrations(ROOT))
     run = admit_run(db, ("victory",))
@@ -191,7 +250,9 @@ def test_pilot_requires_a_duplicate_and_can_claim_only_its_cohort(migration_db):
     assert [job.passage for job in claim_due(db, 64)] == ["Bread"]
 
 
-def test_begin_vector_writes_marks_only_current_live_claims_and_commits(migration_db):
+def test_begin_vector_writes_marks_only_current_live_claims_and_commits(
+    migration_db: psycopg.Connection,
+) -> None:
     db = migration_db
     apply_migrations(db, load_migrations(ROOT))
     passages = {code: code for code in ("live", "expired", "reclaimed", "retired")}
@@ -205,10 +266,10 @@ def test_begin_vector_writes_marks_only_current_live_claims_and_commits(migratio
     reconcile(db, "victory", {"retired": "Replacement"})
 
     live_id = jobs["live"].document_id
-    with psycopg.connect(db.info.dsn, autocommit=True) as worker:
-        worker.execute("SET ROLE supermarket_ingestor")
+    with psycopg.connect(db.info.dsn, autocommit=True) as worker_conn:
+        worker_conn.execute("SET ROLE supermarket_ingestor")
         batch = sorted(jobs.values(), key=lambda job: job.document_id, reverse=True)
-        assert embeddings.begin_vector_writes(worker, batch) == {live_id: False}
+        assert embeddings.begin_vector_writes(worker_conn, batch) == {live_id: False}
 
     assert db.execute(
         "SELECT document_id FROM public.product_embedding_revisions WHERE vector_write_unresolved"
@@ -216,8 +277,8 @@ def test_begin_vector_writes_marks_only_current_live_claims_and_commits(migratio
 
 
 def test_finish_vector_writes_preserves_prior_markers_and_only_finishes_live_successes(
-    migration_db,
-):
+    migration_db: psycopg.Connection,
+) -> None:
     db = migration_db
     apply_migrations(db, load_migrations(ROOT))
     passages = {
@@ -226,14 +287,20 @@ def test_finish_vector_writes_preserves_prior_markers_and_only_finishes_live_suc
     reconcile(db, "victory", passages)
     jobs = {job.passage: job for job in claim_due(db, 10)}
 
-    def states():
-        return {
-            code: (status, unresolved, token, expires_at)
-            for code, status, unresolved, token, expires_at in db.execute(
-                "SELECT item_code, status, vector_write_unresolved, lease_token, lease_expires_at "
-                "FROM public.product_embedding_revisions"
-            )
-        }
+    def states() -> dict[str, tuple[str, bool, UUID | None, datetime | None]]:
+        result: dict[str, tuple[str, bool, UUID | None, datetime | None]] = {}
+        for row in db.execute(
+            "SELECT item_code, status, vector_write_unresolved, lease_token, lease_expires_at "
+            "FROM public.product_embedding_revisions"
+        ):
+            code, status, unresolved, token, expires_at = row
+            assert isinstance(code, str)
+            assert isinstance(status, str)
+            assert isinstance(unresolved, bool)
+            assert token is None or isinstance(token, UUID)
+            assert expires_at is None or isinstance(expires_at, datetime)
+            result[code] = (status, unresolved, token, expires_at)
+        return result
 
     ambiguous = jobs["ambiguous"]
     with psycopg.connect(db.info.dsn, autocommit=True) as first_worker:
@@ -244,10 +311,10 @@ def test_finish_vector_writes_preserves_prior_markers_and_only_finishes_live_suc
     _expire_claims(db, ambiguous.document_id)
     (jobs["ambiguous"],) = claim_due(db, 1, document_ids=(ambiguous.document_id,))
 
-    with psycopg.connect(db.info.dsn, autocommit=True) as worker:
-        worker.execute("SET ROLE supermarket_ingestor")
+    with psycopg.connect(db.info.dsn, autocommit=True) as worker_conn:
+        worker_conn.execute("SET ROLE supermarket_ingestor")
         batch = sorted(jobs.values(), key=lambda job: job.document_id, reverse=True)
-        prior_unresolved = embeddings.begin_vector_writes(worker, batch)
+        prior_unresolved = embeddings.begin_vector_writes(worker_conn, batch)
         assert prior_unresolved == {
             job.document_id: code == "ambiguous" for code, job in jobs.items()
         }
@@ -264,7 +331,7 @@ def test_finish_vector_writes_preserves_prior_markers_and_only_finishes_live_suc
             for status, unresolved, token, _ in before.values()
         )
         successes = [job for job in batch if job != jobs["unconfirmed"]]
-        assert embeddings.finish_vector_writes(worker, successes, prior_unresolved) == (2, 2)
+        assert embeddings.finish_vector_writes(worker_conn, successes, prior_unresolved) == (2, 2)
 
     assert states() == {
         **before,
@@ -273,31 +340,35 @@ def test_finish_vector_writes_preserves_prior_markers_and_only_finishes_live_suc
     }
 
 
-def _queue_batch(db, contract=CONTRACT):
+def _queue_batch(db: psycopg.Connection, contract: EmbeddingContract = CONTRACT) -> dict[int, str]:
     apply_migrations(db, load_migrations(ROOT))
     reconcile(db, "victory", {"a": "Milk", "b": "Bread", "c": "Eggs"}, contract=contract)
-    return dict(
-        db.execute(
-            "SELECT document_id, passage FROM public.product_embedding_revisions "
-            "ORDER BY document_id"
-        )
-    )
+    result: dict[int, str] = {}
+    for row in db.execute(
+        "SELECT document_id, passage FROM public.product_embedding_revisions ORDER BY document_id"
+    ):
+        doc_id, passage = row
+        assert type(doc_id) is int and isinstance(passage, str)
+        result[doc_id] = passage
+    return result
 
 
-def _write_states(db):
+def _write_states(db: psycopg.Connection) -> list[TupleRow]:
     return db.execute(
         "SELECT status, vector_write_unresolved, lease_token IS NULL "
         "FROM public.product_embedding_revisions ORDER BY document_id"
     ).fetchall()
 
 
-def _assert_batch_unlocked(db, document_ids):
+def _assert_batch_unlocked(db: psycopg.Connection, document_ids: Sequence[int]) -> None:
     for document_id in document_ids:
         with embeddings.lock_vector_document(db, document_id) as acquired:
             assert acquired
 
 
-def test_drain_command_upserts_one_sorted_batch(migration_db, monkeypatch):
+def test_drain_command_upserts_one_sorted_batch(
+    migration_db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
     db = migration_db
     contract = replace(CONTRACT, dimensions=128)
     passages = _queue_batch(db, contract)
@@ -305,27 +376,37 @@ def test_drain_command_upserts_one_sorted_batch(migration_db, monkeypatch):
     vectors = {
         i: [float(index == i) for index in range(contract.dimensions)] for i in rendered.values()
     }
-    upserts = []
+    upserts: list[list[dict[str, object]]] = []
 
-    def respond(request):
+    def respond(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        payload = json.loads(request.content)
+        payload = json_dict(request.content.decode("utf-8"))
         if request.url.host == "gemini.test":
             assert path == f"/custom/v1beta/models/{contract.model}:batchEmbedContents"
             assert request.headers["x-goog-api-key"] == "gemini-stub"
-            batch = payload["requests"]
+            batch = [as_dict(entry) for entry in as_list(payload["requests"])]
             assert len(batch) == len(passages)
             assert all(entry["outputDimensionality"] == contract.dimensions for entry in batch)
             return httpx.Response(
                 200,
                 json={
                     "embeddings": [
-                        {"values": vectors[rendered[entry["content"]["parts"][0]["text"]]]}
+                        {
+                            "values": vectors[
+                                rendered[
+                                    str_field(
+                                        as_dict(as_list(dict_field(entry, "content")["parts"])[0]),
+                                        "text",
+                                    )
+                                ]
+                            ]
+                        }
                         for entry in batch
                     ]
                 },
             )
         assert request.url.host == "zilliz.test"
+        data: object
         if path.endswith("/collections/describe"):
             data = {
                 "autoId": False,
@@ -348,25 +429,50 @@ def test_drain_command_upserts_one_sorted_batch(migration_db, monkeypatch):
             for document_id in passages:
                 with embeddings.lock_vector_document(db, document_id) as acquired:
                     assert not acquired
-            rows = payload["data"]
+            rows = [as_dict(entry) for entry in as_list(payload["data"])]
             upserts.append(rows)
             data = {"upsertCount": len(rows), "upsertIds": [row["primary_key"] for row in rows]}
         return httpx.Response(200, json={"code": 0, "data": data})
 
-    def connect():
+    def connect() -> psycopg.Connection:
         connection = psycopg.connect(db.info.dsn, autocommit=True)
         connection.execute("SET ROLE supermarket_ingestor")
         return connection
 
     client = httpx.Client(transport=httpx.MockTransport(respond))
-    monkeypatch.setattr(worker.httpx, "Client", lambda **kwargs: client)
-    monkeypatch.setattr(
-        worker, "claim_due", lambda *args, **kwargs: claim_due(*args, **kwargs)[::-1]
-    )
-    begin = Mock(wraps=worker.begin_vector_writes)
-    finish = Mock(wraps=worker.finish_vector_writes)
-    monkeypatch.setattr(worker, "begin_vector_writes", begin)
-    monkeypatch.setattr(worker, "finish_vector_writes", finish)
+
+    def fake_client(**_kwargs: object) -> httpx.Client:
+        return client
+
+    def reversed_claim(
+        conn: psycopg.Connection,
+        limit: int,
+        *,
+        document_ids: Sequence[int] | None = None,
+    ) -> tuple[ClaimedEmbedding, ...]:
+        return claim_due(conn, limit, document_ids=document_ids)[::-1]
+
+    begin_calls: list[list[ClaimedEmbedding]] = []
+    finish_calls: list[list[ClaimedEmbedding]] = []
+    real_begin = worker.begin_vector_writes
+    real_finish = worker.finish_vector_writes
+
+    def spy_begin(conn: psycopg.Connection, jobs: Sequence[ClaimedEmbedding]) -> dict[int, bool]:
+        begin_calls.append(list(jobs))
+        return real_begin(conn, jobs)
+
+    def spy_finish(
+        conn: psycopg.Connection,
+        jobs: Sequence[ClaimedEmbedding],
+        prior_unresolved: Mapping[int, bool],
+    ) -> tuple[int, int]:
+        finish_calls.append(list(jobs))
+        return real_finish(conn, jobs, prior_unresolved)
+
+    monkeypatch.setattr(worker.httpx, "Client", fake_client)
+    monkeypatch.setattr(worker, "claim_due", reversed_claim)
+    monkeypatch.setattr(worker, "begin_vector_writes", spy_begin)
+    monkeypatch.setattr(worker, "finish_vector_writes", spy_finish)
 
     assert (
         main(
@@ -391,18 +497,79 @@ def test_drain_command_upserts_one_sorted_batch(migration_db, monkeypatch):
             for i, document_id in enumerate(passages)
         ]
     ]
-    begin.assert_called_once()
-    finish.assert_called_once()
-    for fence in (begin, finish):
-        assert [job.document_id for job in fence.call_args.args[1]] == list(passages)
+    assert len(begin_calls) == 1
+    assert len(finish_calls) == 1
+    for fence_calls in (begin_calls, finish_calls):
+        assert [job.document_id for job in fence_calls[0]] == list(passages)
     assert _write_states(db) == [("ready", False, True)] * len(passages)
+
+
+def _assert_drain_budget_outcomes(
+    db: psycopg.Connection,
+    capture: _Capture,
+    embedder: _StubEmbedder,
+    vector_store: _StubVectorStore,
+    connections: Sequence[psycopg.Connection],
+    claims: Sequence[tuple[psycopg.Connection, int]],
+    *,
+    concurrency: int,
+    stop_for: str | None,
+    limit: int,
+    queued: int,
+) -> None:
+    assert vector_store.validate_calls == 1
+    assert len(vector_store.delete_calls) == int(stop_for is None)
+    assert len(connections) == (1 if concurrency == 1 else concurrency + 1)
+    assert all(connection.closed for connection in connections)
+    workers = connections if concurrency == 1 else connections[1:]
+    assert {connection for connection, _ in claims} == set(workers)
+    claimed_ids = {document_id for _, document_id in claims}
+    assert len(claimed_ids) == len(claims) == limit
+
+    result = dict_field(
+        next(
+            record for record in capture.records if record["event"] == "embeddings.drain_finished"
+        ),
+        "fields",
+    )
+    ready = limit if stop_for is None else 0
+    assert (result["claimed_count"], result["ready_count"], result["retry_count"]) == (
+        limit,
+        ready,
+        limit - ready,
+    )
+    assert (result["failed_count"], result["stale_count"], result["contract_mismatch_count"]) == (
+        0,
+        0,
+        0,
+    )
+    if stop_for == "schema_error":
+        assert result["error_code"] == "ZILLIZ_UNAVAILABLE"
+        assert embedder.calls == []
+    upserts = [entry[0] for call in vector_store.upsert_calls for entry in call]
+    assert len(upserts) == ready
+    assert set(upserts) == (claimed_ids if ready else set())
+    states = db.execute(
+        "SELECT document_id, status, attempts, lease_token IS NULL, lease_expires_at IS NULL "
+        "FROM public.product_embedding_revisions"
+    ).fetchall()
+    assert len(states) == queued
+    for document_id, status, attempts, no_token, no_expiry in states:
+        assert attempts == int(document_id in claimed_ids)
+        assert status == ("ready" if document_id in upserts else "pending")
+        assert no_token and no_expiry
 
 
 @pytest.mark.parametrize(
     ("concurrency", "stop_for"),
     [(1, None), (4, None), (4, "cancelled"), (4, "deadline"), (4, "schema_error")],
 )
-def test_drain_command_shares_claim_budget(migration_db, monkeypatch, concurrency, stop_for):
+def test_drain_command_shares_claim_budget(
+    migration_db: psycopg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    concurrency: int,
+    stop_for: str | None,
+) -> None:
     db = migration_db
     limit, batch_size, queued = 7, 2, 11
     apply_migrations(db, load_migrations(ROOT))
@@ -410,35 +577,40 @@ def test_drain_command_shares_claim_budget(migration_db, monkeypatch, concurrenc
         reconcile(db, "victory", {"old": "Retired milk"})
     reconcile(db, "victory", {"old": None, **{str(i): f"Product {i}" for i in range(queued)}})
     dsn = db.info.dsn
-    connections = []
-    claims = []
+    connections: list[psycopg.Connection] = []
+    claims: list[tuple[psycopg.Connection, int]] = []
     lock = Lock()
     deadline_reached = Event()
     first_batches = concurrency
     short_claim = stop_for is None
 
-    def connect():
+    def connect() -> psycopg.Connection:
         connection = psycopg.connect(dsn, autocommit=True)
         connection.execute("SET ROLE supermarket_ingestor")
         with lock:
             connections.append(connection)
         return connection
 
-    def record_claim(connection, count, **kwargs):
+    def record_claim(
+        connection: psycopg.Connection,
+        count: int,
+        *,
+        document_ids: Sequence[int] | None = None,
+    ) -> tuple[ClaimedEmbedding, ...]:
         nonlocal short_claim
         with lock:
             if short_claim and count == batch_size:
                 # Simulate a short SKIP LOCKED selection with additional rows still due.
                 count -= 1
                 short_claim = False
-        jobs = claim_due(connection, count, **kwargs)
+        jobs = claim_due(connection, count, document_ids=document_ids)
         with lock:
             claims.extend((connection, job.document_id) for job in jobs)
         if stop_for == "schema_error":
             simultaneous_batches.wait(timeout=10)
         return jobs
 
-    def stop_after_claims():
+    def stop_after_claims() -> None:
         if stop_for == "deadline":
             deadline_reached.set()
         if stop_for == "cancelled":
@@ -448,7 +620,7 @@ def test_drain_command_shares_claim_budget(migration_db, monkeypatch, concurrenc
 
     simultaneous_batches = Barrier(concurrency, action=stop_after_claims)
 
-    def embed(passages, contract):
+    def embed(passages: Sequence[str], _contract: EmbeddingContract) -> tuple[Vectors, ...]:
         nonlocal first_batches
         with lock:
             first_batches -= 1
@@ -457,21 +629,26 @@ def test_drain_command_shares_claim_budget(migration_db, monkeypatch, concurrenc
             simultaneous_batches.wait(timeout=10)
         return (Vectors((1.0,)),) * len(passages)
 
-    embedder = Mock(spec=GeminiEmbedder)
-    embedder.embed_batch.side_effect = embed
-    vector_store = Mock(spec=ZillizVectorStore)
-    if stop_for == "schema_error":
-        vector_store.validate_schema.side_effect = RemoteError(
-            "ZILLIZ_UNAVAILABLE", http_status=503
-        )
+    def fail_schema() -> None:
+        raise RemoteError("ZILLIZ_UNAVAILABLE", http_status=503)
+
+    embedder = _StubEmbedder(embed)
+    vector_store = _StubVectorStore(on_validate=fail_schema if stop_for == "schema_error" else None)
     capture = _Capture()
-    monkeypatch.setattr(worker, "GeminiEmbedder", lambda *_: embedder)
-    monkeypatch.setattr(worker, "ZillizVectorStore", lambda *_, **__: vector_store)
+
+    def make_embedder(*_args: object) -> _StubEmbedder:
+        return embedder
+
+    def make_store(*_args: object, **_kwargs: object) -> _StubVectorStore:
+        return vector_store
+
+    monkeypatch.setattr(worker, "GeminiEmbedder", make_embedder)
+    monkeypatch.setattr(worker, "ZillizVectorStore", make_store)
     monkeypatch.setattr(worker, "claim_due", record_claim)
-    monkeypatch.setattr(worker, "monotonic", lambda: 60 if deadline_reached.is_set() else 0)
+    monkeypatch.setattr(worker, "monotonic", lambda: 60.0 if deadline_reached.is_set() else 0.0)
 
     previous_handler = signal.getsignal(signal.SIGTERM)
-    exit_code = {"cancelled": 130, "schema_error": 1}.get(stop_for, 0)
+    exit_code = {"cancelled": 130, "schema_error": 1}.get(stop_for or "", 0)
     assert (
         main(
             ["embeddings-drain", "--limit", str(limit)],
@@ -490,48 +667,18 @@ def test_drain_command_shares_claim_budget(migration_db, monkeypatch, concurrenc
         == exit_code
     )
     assert signal.getsignal(signal.SIGTERM) is previous_handler
-    vector_store.validate_schema.assert_called_once_with()
-    assert vector_store.delete.call_count == int(stop_for is None)
-    assert len(connections) == (1 if concurrency == 1 else concurrency + 1)
-    assert all(connection.closed for connection in connections)
-    workers = connections if concurrency == 1 else connections[1:]
-    assert {connection for connection, _ in claims} == set(workers)
-    claimed_ids = {document_id for _, document_id in claims}
-    assert len(claimed_ids) == len(claims) == limit
-
-    result = next(
-        record["fields"]
-        for record in capture.records
-        if record["event"] == "embeddings.drain_finished"
+    _assert_drain_budget_outcomes(
+        db,
+        capture,
+        embedder,
+        vector_store,
+        connections,
+        claims,
+        concurrency=concurrency,
+        stop_for=stop_for,
+        limit=limit,
+        queued=queued,
     )
-    ready = limit if stop_for is None else 0
-    assert (result["claimed_count"], result["ready_count"], result["retry_count"]) == (
-        limit,
-        ready,
-        limit - ready,
-    )
-    assert (result["failed_count"], result["stale_count"], result["contract_mismatch_count"]) == (
-        0,
-        0,
-        0,
-    )
-    if stop_for == "schema_error":
-        assert result["error_code"] == "ZILLIZ_UNAVAILABLE"
-        embedder.embed_batch.assert_not_called()
-    upserts = [
-        entry[0] for call in vector_store.upsert_batch.call_args_list for entry in call.args[0]
-    ]
-    assert len(upserts) == ready
-    assert set(upserts) == (claimed_ids if ready else set())
-    states = db.execute(
-        "SELECT document_id, status, attempts, lease_token IS NULL, lease_expires_at IS NULL "
-        "FROM public.product_embedding_revisions"
-    ).fetchall()
-    assert len(states) == queued
-    for document_id, status, attempts, no_token, no_expiry in states:
-        assert attempts == int(document_id in claimed_ids)
-        assert status == ("ready" if document_id in upserts else "pending")
-        assert no_token and no_expiry
 
 
 @pytest.mark.parametrize(
@@ -542,61 +689,75 @@ def test_drain_command_shares_claim_budget(migration_db, monkeypatch, concurrenc
         ("gemini", [(1, 1)] * 4),
     ],
 )
-def test_drain_steps_down_once_per_throttled_pool(migration_db, monkeypatch, service, pools):
+def test_drain_steps_down_once_per_throttled_pool(
+    migration_db: psycopg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    service: str,
+    pools: Sequence[tuple[int, int]],
+) -> None:
     db = migration_db
     _queue_batch(db)
     reconcile(db, "victory", {"d": "Coffee"})
     clock = _Clock()
     capture = _Capture()
-    claims = [[] for _ in pools]
-    connections = [[] for _ in pools]
+    claims: list[list[tuple[psycopg.Connection, int]]] = [[] for _ in pools]
+    connections: list[list[psycopg.Connection]] = [[] for _ in pools]
     barriers = [Barrier(concurrency) for concurrency, _ in pools]
     lock = Lock()
     attempt = 0
 
-    def connect():
+    def connect() -> psycopg.Connection:
         connection = psycopg.connect(db.info.dsn, autocommit=True)
         connection.execute("SET ROLE supermarket_ingestor")
         with lock:
             connections[attempt].append(connection)
         return connection
 
-    def record_claim(connection, count, **kwargs):
+    def record_claim(
+        connection: psycopg.Connection,
+        count: int,
+        *,
+        document_ids: Sequence[int] | None = None,
+    ) -> tuple[ClaimedEmbedding, ...]:
         with lock:
             claims[attempt].append((connection, count))
         # Give every worker a row while observing the real reservation size.
-        jobs = claim_due(connection, 1, **kwargs)
+        jobs = claim_due(connection, 1, document_ids=document_ids)
         assert len(jobs) == 1
         return jobs
 
-    def throttle(*_):
+    def throttle_embed(
+        _passages: Sequence[str], _contract: EmbeddingContract
+    ) -> tuple[Vectors, ...]:
         peer = barriers[attempt].wait(timeout=10)
         retry_after = (7, 3, 0, 100)[attempt] if peer == 0 else 1
         raise RemoteError(
             f"{service.upper()}_UNAVAILABLE", http_status=429, retry_after=retry_after
         )
 
-    def assert_requeued():
+    def throttle_upsert(_entries: Sequence[_UpsertEntry]) -> None:
+        peer = barriers[attempt].wait(timeout=10)
+        retry_after = (7, 3, 0, 100)[attempt] if peer == 0 else 1
+        raise RemoteError(
+            f"{service.upper()}_UNAVAILABLE", http_status=429, retry_after=retry_after
+        )
+
+    def assert_requeued() -> None:
         assert db.execute(
             "SELECT bool_and(status = 'pending' AND next_attempt_at <= clock_timestamp() "
             "AND lease_token IS NULL AND lease_expires_at IS NULL) "
             "FROM public.product_embedding_revisions"
         ).fetchone() == (True,)
 
-    def pause(seconds):
+    def pause(seconds: float) -> None:
         nonlocal attempt
         assert all(connection.closed for connection in connections[attempt])
         assert_requeued()
         clock.sleep(seconds)
         attempt += 1
 
-    embedder = Mock(spec=GeminiEmbedder)
-    embedder.embed_batch.side_effect = lambda passages, _: (Vectors((1.0,)),) * len(passages)
-    vector_store = Mock(spec=ZillizVectorStore)
-    if service == "gemini":
-        embedder.embed_batch.side_effect = throttle
-    else:
-        vector_store.upsert_batch.side_effect = throttle
+    embedder = _StubEmbedder(throttle_embed if service == "gemini" else None)
+    vector_store = _StubVectorStore(on_upsert=throttle_upsert if service == "zilliz" else None)
     monkeypatch.setattr(worker, "claim_due", record_claim)
 
     concurrency, batch_size = pools[0]
@@ -614,24 +775,28 @@ def test_drain_steps_down_once_per_throttled_pool(migration_db, monkeypatch, ser
     )
 
     assert clock.sleeps == [7, 10, 20]
-    for (concurrency, batch_size), workers, claimed in zip(pools, connections, claims, strict=True):
-        assert len(claimed) == concurrency
+    for (pool_concurrency, pool_batch_size), workers, claimed in zip(
+        pools, connections, claims, strict=True
+    ):
+        assert len(claimed) == pool_concurrency
         assert {connection for connection, _ in claimed} == (
-            set(workers) if concurrency > 1 else {db}
+            set(workers) if pool_concurrency > 1 else {db}
         )
-        assert all(count == batch_size for _, count in claimed)
+        assert all(count == pool_batch_size for _, count in claimed)
         assert all(connection.closed for connection in workers)
     backoffs = [
-        r["fields"] for r in capture.records if r["event"] == "embeddings.rate_limit_backoff"
+        dict_field(r, "fields")
+        for r in capture.records
+        if r["event"] == "embeddings.rate_limit_backoff"
     ]
     assert [record["backoff_retries"] for record in backoffs] == [1, 2, 3]
-    assert [(r["concurrency"], r["batch_size"]) for r in backoffs] == pools[1:]
+    assert [(r["concurrency"], r["batch_size"]) for r in backoffs] == list(pools[1:])
     assert [record["delay_seconds"] for record in backoffs] == clock.sleeps
-    attempts = sum(concurrency for concurrency, _ in pools)
+    attempts = sum(pool_concurrency for pool_concurrency, _ in pools)
     assert (result.claimed, result.ready, result.retry, result.stale) == (attempts, 0, attempts, 0)
     assert result.remote_http_status == 429
     assert result.stopped_for == f"{service.upper()}_UNAVAILABLE"
-    vector_store.validate_schema.assert_called_once_with()
+    assert vector_store.validate_calls == 1
     assert_requeued()
     assert db.execute(
         "SELECT count(*) FROM public.product_embedding_revisions WHERE vector_write_unresolved"
@@ -641,14 +806,16 @@ def test_drain_steps_down_once_per_throttled_pool(migration_db, monkeypatch, ser
 @pytest.mark.parametrize(
     "stop_for", [None, "cancelled_in_attempt", "cancelled_in_sleep", "deadline"]
 )
-def test_drain_keeps_successes_and_budget_across_throttling(migration_db, stop_for):
+def test_drain_keeps_successes_and_budget_across_throttling(
+    migration_db: psycopg.Connection, stop_for: str | None
+) -> None:
     db = migration_db
     _queue_batch(db)
     clock = _Clock()
     cancelled = Event()
-    calls = []
+    calls: list[str] = []
 
-    def embed(passages, _):
+    def embed(passages: Sequence[str], _contract: EmbeddingContract) -> tuple[Vectors, ...]:
         assert len(passages) == 1
         calls.extend(passages)
         if len(calls) == 2:
@@ -657,14 +824,13 @@ def test_drain_keeps_successes_and_budget_across_throttling(migration_db, stop_f
             raise RemoteError("GEMINI_UNAVAILABLE", http_status=429, retry_after=8)
         return (Vectors((1.0,)),)
 
-    def pause(seconds):
+    def pause(seconds: float) -> None:
         clock.sleep(seconds)
         if stop_for == "cancelled_in_sleep":
             cancelled.set()
 
-    embedder = Mock(spec=GeminiEmbedder)
-    embedder.embed_batch.side_effect = embed
-    vector_store = Mock(spec=ZillizVectorStore)
+    embedder = _StubEmbedder(embed)
+    vector_store = _StubVectorStore()
     result = worker.drain(
         db,
         embedder,
@@ -698,51 +864,62 @@ def test_drain_keeps_successes_and_budget_across_throttling(migration_db, stop_f
     ).fetchall() == [("pending", 3 - ready), ("ready", ready)]
 
 
-def test_drain_stops_sibling_claims_when_an_in_flight_write_succeeds(migration_db, monkeypatch):
+def test_drain_stops_sibling_claims_when_an_in_flight_write_succeeds(
+    migration_db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
     db = migration_db
     _queue_batch(db)
     reconcile(db, "victory", {"d": "Coffee"})
     clock = _Clock()
     writes_in_flight = Barrier(2)
     throttled_claim_released = Event()
-    first_pool = []
-    saved = []
+    first_pool: list[psycopg.Connection] = []
+    saved: list[int] = []
 
-    def connect():
+    def connect() -> psycopg.Connection:
         return psycopg.connect(db.info.dsn, autocommit=True)
 
-    def record_claim(connection, count, **kwargs):
+    def record_claim(
+        connection: psycopg.Connection,
+        count: int,
+        *,
+        document_ids: Sequence[int] | None = None,
+    ) -> tuple[ClaimedEmbedding, ...]:
         if not clock.sleeps:
             assert not throttled_claim_released.is_set()
             first_pool.append(connection)
-        return claim_due(connection, count, **kwargs)
+        return claim_due(connection, count, document_ids=document_ids)
 
     finish_claim = worker.finish_claim
 
-    def release(connection, job, **kwargs):
-        released = finish_claim(connection, job, **kwargs)
+    def release(
+        connection: psycopg.Connection,
+        job: ClaimedEmbedding,
+        *,
+        status: str,
+        delay_seconds: float = 0,
+    ) -> bool:
+        released = finish_claim(connection, job, status=status, delay_seconds=delay_seconds)
         if not clock.sleeps:
             assert released
             throttled_claim_released.set()
         return released
 
-    def upsert(entries):
+    def upsert(entries: Sequence[_UpsertEntry]) -> None:
         if not clock.sleeps:
             if writes_in_flight.wait(timeout=10) == 0:
                 raise RemoteError("ZILLIZ_UNAVAILABLE", http_status=429)
             assert throttled_claim_released.wait(timeout=10)
         saved.extend(document_id for document_id, _, _ in entries)
 
-    def pause(seconds):
+    def pause(seconds: float) -> None:
         assert len(first_pool) == 2
         assert all(connection.closed for connection in first_pool)
         assert len(saved) == 1
         clock.sleep(seconds)
 
-    embedder = Mock(spec=GeminiEmbedder)
-    embedder.embed_batch.side_effect = lambda passages, _: (Vectors((1.0,)),) * len(passages)
-    vector_store = Mock(spec=ZillizVectorStore)
-    vector_store.upsert_batch.side_effect = upsert
+    embedder = _StubEmbedder()
+    vector_store = _StubVectorStore(on_upsert=upsert)
     monkeypatch.setattr(worker, "claim_due", record_claim)
     monkeypatch.setattr(worker, "finish_claim", release)
 
@@ -765,17 +942,19 @@ def test_drain_stops_sibling_claims_when_an_in_flight_write_succeeds(migration_d
     assert result.stopped_for is None
 
 
-def test_drain_retries_throttled_zilliz_schema(migration_db):
+def test_drain_retries_throttled_zilliz_schema(migration_db: psycopg.Connection) -> None:
     db = migration_db
     _queue_batch(db)
     clock = _Clock()
-    embedder = Mock(spec=GeminiEmbedder)
-    embedder.embed_batch.side_effect = lambda passages, _: (Vectors((1.0,)),) * len(passages)
-    vector_store = Mock(spec=ZillizVectorStore)
-    vector_store.validate_schema.side_effect = [
-        RemoteError("ZILLIZ_UNAVAILABLE", http_status=429),
-        None,
-    ]
+    embedder = _StubEmbedder()
+    outcomes = iter([RemoteError("ZILLIZ_UNAVAILABLE", http_status=429), None])
+
+    def validate_once() -> None:
+        outcome = next(outcomes)
+        if outcome is not None:
+            raise outcome
+
+    vector_store = _StubVectorStore(on_validate=validate_once)
 
     result = worker.drain(
         db,
@@ -789,36 +968,47 @@ def test_drain_retries_throttled_zilliz_schema(migration_db):
     )
 
     assert clock.sleeps == [5]
-    assert vector_store.validate_schema.call_count == 2
+    assert vector_store.validate_calls == 2
     assert (result.claimed, result.ready, result.retry) == (6, 3, 3)
     assert result.stopped_for is None
 
 
 @pytest.mark.parametrize("fail_after_upsert", [False, True])
-def test_drain_recovers_unfinished_batch(migration_db, monkeypatch, fail_after_upsert):
+def test_drain_recovers_unfinished_batch(
+    migration_db: psycopg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_after_upsert: bool,
+) -> None:
     db = migration_db
     passages = _queue_batch(db)
-    embedder = Mock(spec=GeminiEmbedder)
-    embedder.embed_batch.return_value = (Vectors((1.0,)),) * len(passages)
-    vector_store = Mock(spec=ZillizVectorStore)
-    stored = set()
+    embedder = _StubEmbedder()
+    stored: set[int] = set()
+    upsert_attempts = 0
 
-    def upsert(entries):
+    def upsert(entries: Sequence[_UpsertEntry]) -> None:
+        nonlocal upsert_attempts
+        upsert_attempts += 1
         assert _write_states(db) == [("pending", True, False)] * len(passages)
-        if not fail_after_upsert and vector_store.upsert_batch.call_count == 1:
+        if not fail_after_upsert and upsert_attempts == 1:
             raise RemoteError("ZILLIZ_UNAVAILABLE")
         stored.update(document_id for document_id, _, _ in entries)
 
-    vector_store.upsert_batch.side_effect = upsert
+    vector_store = _StubVectorStore(on_upsert=upsert)
     with psycopg.connect(db.info.dsn, autocommit=True) as connection:
         connection.execute("SET ROLE supermarket_ingestor")
         if fail_after_upsert:
-            finish = Mock(side_effect=RuntimeError("injected finish failure"))
+            finish_calls = 0
+
+            def fail_finish(*_args: object, **_kwargs: object) -> tuple[int, int]:
+                nonlocal finish_calls
+                finish_calls += 1
+                raise RuntimeError("injected finish failure")
+
             with monkeypatch.context() as patch:
-                patch.setattr(worker, "finish_vector_writes", finish)
+                patch.setattr(worker, "finish_vector_writes", fail_finish)
                 with pytest.raises(RuntimeError, match="injected finish failure"):
                     worker.drain(connection, embedder, vector_store, batch_size=len(passages))
-            finish.assert_called_once()
+            assert finish_calls == 1
             assert stored == set(passages)
         else:
             result = worker.drain(connection, embedder, vector_store, batch_size=len(passages))
@@ -827,7 +1017,7 @@ def test_drain_recovers_unfinished_batch(migration_db, monkeypatch, fail_after_u
             assert not stored
 
         assert _write_states(db) == [("pending", True, not fail_after_upsert)] * len(passages)
-        _assert_batch_unlocked(db, passages)
+        _assert_batch_unlocked(db, list(passages))
         if fail_after_upsert:
             _expire_claims(db, *passages)
         else:
@@ -837,30 +1027,32 @@ def test_drain_recovers_unfinished_batch(migration_db, monkeypatch, fail_after_u
 
         result = worker.drain(connection, embedder, vector_store, batch_size=len(passages))
         assert (result.ready, result.retry, result.stale) == (len(passages), 0, 0)
-        assert vector_store.upsert_batch.call_count == 2
+        assert len(vector_store.upsert_calls) == 2
         assert stored == set(passages)
         assert _write_states(db) == [("ready", True, True)] * len(passages)
-        _assert_batch_unlocked(db, passages)
+        _assert_batch_unlocked(db, list(passages))
 
 
 @pytest.mark.parametrize("include_live", [False, True])
-def test_drain_excludes_contested_and_expired_claims(migration_db, include_live):
+def test_drain_excludes_contested_and_expired_claims(
+    migration_db: psycopg.Connection, include_live: bool
+) -> None:
     db = migration_db
     contested, expired, live = _queue_batch(db)
     document_ids = (contested, expired, live) if include_live else (contested, expired)
 
-    def embed(passages, contract):
+    def embed(passages: Sequence[str], _contract: EmbeddingContract) -> tuple[Vectors, ...]:
         _expire_claims(db, expired)
         return (Vectors((1.0,)),) * len(passages)
 
-    embedder = Mock(spec=GeminiEmbedder)
-    embedder.embed_batch.side_effect = embed
-    vector_store = Mock(spec=ZillizVectorStore)
+    embedder = _StubEmbedder(embed)
+    vector_store = _StubVectorStore()
     with psycopg.connect(db.info.dsn, autocommit=True) as connection:
         connection.execute("SET ROLE supermarket_ingestor")
         with embeddings.lock_vector_document(db, contested) as acquired:
             assert acquired
-            (before,) = db.execute("SELECT clock_timestamp()").fetchone()
+            before = must(db.execute("SELECT clock_timestamp()").fetchone())[0]
+            assert isinstance(before, datetime)
             result = worker.drain(
                 connection,
                 embedder,
@@ -869,23 +1061,28 @@ def test_drain_excludes_contested_and_expired_claims(migration_db, include_live)
                 limit=len(document_ids),
                 document_ids=document_ids,
             )
-            after, next_attempt, lease = db.execute(
-                "SELECT clock_timestamp(), next_attempt_at, lease_token "
-                "FROM public.product_embedding_revisions WHERE document_id=%s",
-                (contested,),
-            ).fetchone()
+            after, next_attempt, lease = must(
+                db.execute(
+                    "SELECT clock_timestamp(), next_attempt_at, lease_token "
+                    "FROM public.product_embedding_revisions WHERE document_id=%s",
+                    (contested,),
+                ).fetchone()
+            )
+            assert isinstance(after, datetime) and isinstance(next_attempt, datetime)
             assert before + timedelta(seconds=1) <= next_attempt <= after + timedelta(seconds=1)
             assert lease is None
 
         assert (result.ready, result.retry, result.stale) == (int(include_live), 1, 1)
         if include_live:
-            vector_store.upsert_batch.assert_called_once_with([(live, "IL", (1.0,))])
+            assert vector_store.upsert_calls == [[(live, "IL", (1.0,))]]
         else:
-            vector_store.upsert_batch.assert_not_called()
+            assert vector_store.upsert_calls == []
         _assert_batch_unlocked(db, document_ids)
 
 
-def test_product_revisions_and_migration_preserve_catalog_contract(migration_db):
+def test_product_revisions_and_migration_preserve_catalog_contract(
+    migration_db: psycopg.Connection,
+) -> None:
     db = migration_db
     migrations = load_migrations(ROOT)[:11]
     apply_migrations(db, migrations[:6])
@@ -896,9 +1093,9 @@ def test_product_revisions_and_migration_preserve_catalog_contract(migration_db)
         (run.id, run.id),
     )
 
-    def catalog():
+    def catalog() -> tuple[tuple[str, ...], list[TupleRow]]:
         cursor = db.execute("SELECT * FROM public.products ORDER BY chain_id")
-        return tuple(column.name for column in cursor.description), cursor.fetchall()
+        return tuple(column.name for column in must(cursor.description)), cursor.fetchall()
 
     original = catalog()
     assert apply_migrations(db, migrations) == ("007", "008", "009", "010", "011")
@@ -950,7 +1147,9 @@ def test_product_revisions_and_migration_preserve_catalog_contract(migration_db)
     assert catalog() == original
 
 
-def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_db):
+def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(
+    migration_db: psycopg.Connection,
+) -> None:
     from ingestor.repository.embeddings import BackfillPage, backfill_page, queue_counts
 
     db = migration_db
@@ -1007,19 +1206,22 @@ def test_backfill_resumes_and_restarts_without_reembedding_ready_rows(migration_
     assert queue_counts(db)["ready"] == 2
 
 
-def test_contract_migration_preserves_legacy_revisions_and_blocks_lossy_rollback(migration_db):
-    from dataclasses import replace
-
+def test_contract_migration_preserves_legacy_revisions_and_blocks_lossy_rollback(
+    migration_db: psycopg.Connection,
+) -> None:
     from ingestor.embeddings.text import CONTRACT, fingerprint
 
     db = migration_db
     migrations = load_migrations(ROOT)
     apply_migrations(db, migrations[:9])
-    legacy_id = db.execute(
-        "INSERT INTO public.product_embedding_revisions (chain_id,item_code,passage,fingerprint) "
-        "VALUES ('victory','01','Milk',%s) RETURNING document_id",
-        (fingerprint("Milk"),),
-    ).fetchone()[0]
+    legacy_id = must(
+        db.execute(
+            "INSERT INTO public.product_embedding_revisions "
+            "(chain_id,item_code,passage,fingerprint) "
+            "VALUES ('victory','01','Milk',%s) RETURNING document_id",
+            (fingerprint("Milk"),),
+        ).fetchone()
+    )[0]
     assert apply_migrations(db, migrations[:10]) == ("010",)
     assert db.execute(
         "SELECT contract FROM public.product_embedding_revisions WHERE document_id=%s",
@@ -1039,7 +1241,9 @@ def test_contract_migration_preserves_legacy_revisions_and_blocks_lossy_rollback
     assert claim_due(db, 10) == ()
 
 
-def test_backfill_all_resumes_saved_cursor_beyond_default_pages(migration_db):
+def test_backfill_all_resumes_saved_cursor_beyond_default_pages(
+    migration_db: psycopg.Connection,
+) -> None:
     db = migration_db
     apply_migrations(db, load_migrations(ROOT))
     _seed_products(db, {"victory": [f"{number:02d}" for number in range(1, 8)]})
@@ -1052,8 +1256,8 @@ def test_backfill_all_resumes_saved_cursor_beyond_default_pages(migration_db):
     assert db.execute(
         "SELECT chain_id,item_code,complete FROM public.product_embedding_backfill"
     ).fetchone() == ("victory", "04", False)
-    first = _backfill_finished(records)["fields"]
-    assert first["scanned_count"] == 4
+    first = dict_field(_backfill_finished(records), "fields")
+    assert int_field(first, "scanned_count") == 4
     assert first["complete"] is False
 
     code, records = _run_backfill(db, "--all", "--page-size", "1")
@@ -1064,12 +1268,14 @@ def test_backfill_all_resumes_saved_cursor_beyond_default_pages(migration_db):
     assert db.execute(
         "SELECT chain_id,item_code,complete FROM public.product_embedding_backfill"
     ).fetchone() == (None, None, True)
-    resumed = _backfill_finished(records)["fields"]
-    assert resumed["scanned_count"] == 3
+    resumed = dict_field(_backfill_finished(records), "fields")
+    assert int_field(resumed, "scanned_count") == 3
     assert resumed["complete"] is True
 
 
-def test_backfill_all_completes_empty_scope_without_spinning(migration_db):
+def test_backfill_all_completes_empty_scope_without_spinning(
+    migration_db: psycopg.Connection,
+) -> None:
     db = migration_db
     apply_migrations(db, load_migrations(ROOT))
 
@@ -1078,12 +1284,12 @@ def test_backfill_all_completes_empty_scope_without_spinning(migration_db):
     assert db.execute(
         "SELECT chain_id,item_code,complete FROM public.product_embedding_backfill"
     ).fetchone() == (None, None, True)
-    finished = _backfill_finished(records)["fields"]
-    assert finished["scanned_count"] == 0
+    finished = dict_field(_backfill_finished(records), "fields")
+    assert int_field(finished, "scanned_count") == 0
     assert finished["complete"] is True
 
 
-def test_backfill_all_skips_already_complete_scope(migration_db):
+def test_backfill_all_skips_already_complete_scope(migration_db: psycopg.Connection) -> None:
     db = migration_db
     apply_migrations(db, load_migrations(ROOT))
     _seed_products(db, {"victory": ["01", "02"]})
@@ -1095,8 +1301,8 @@ def test_backfill_all_skips_already_complete_scope(migration_db):
 
     code, records = _run_backfill(db, "--all", "--page-size", "1")
     assert code == 0
-    finished = _backfill_finished(records)["fields"]
-    assert finished["scanned_count"] == 0
+    finished = dict_field(_backfill_finished(records), "fields")
+    assert int_field(finished, "scanned_count") == 0
     assert finished["complete"] is True
     assert (
         db.execute(
@@ -1110,7 +1316,7 @@ def test_backfill_all_skips_already_complete_scope(migration_db):
     ).fetchone() == (None, None, True)
 
 
-def test_backfill_all_conflicts_with_pages():
+def test_backfill_all_conflicts_with_pages() -> None:
     with pytest.raises(SystemExit) as exit_info:
         main(["embeddings-backfill", "--all", "--pages", "1"], env={})
     assert exit_info.value.code == 2

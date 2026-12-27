@@ -1,5 +1,3 @@
-"""Transient validated catalog data; no raw XML or persistence behavior."""
-
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal

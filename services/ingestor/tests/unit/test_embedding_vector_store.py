@@ -1,4 +1,4 @@
-import json
+from collections.abc import Iterator, Sequence
 
 import httpx
 import pytest
@@ -12,6 +12,7 @@ from ingestor.embeddings.client import Vectors
 from ingestor.embeddings.remote import RemoteError
 from ingestor.embeddings.text import CONTRACT
 from ingestor.embeddings.vector_store import ZillizVectorStore
+from tests.helpers import as_dict, as_list, int_field, json_dict
 
 ENV = {
     "EMBEDDING_API_KEY": "fake-embedding-secret",
@@ -26,10 +27,10 @@ def make_vector(seed: float = 0.5) -> Vectors:
 
 
 class CollectionStub:
-    def __init__(self):
-        self.requests = []
-        self.upserts = []
-        self.rows = {}
+    def __init__(self) -> None:
+        self.requests: list[str] = []
+        self.upserts: list[list[dict[str, object]]] = []
+        self.rows: dict[int, dict[str, object]] = {}
         self.auto_id = False
         self.metric = "COSINE"
         self.index_type = "AUTOINDEX"
@@ -37,28 +38,29 @@ class CollectionStub:
         self.dim = str(CONTRACT.dimensions)
         self.vector_name = "vector"
         self.vector_type = "FloatVector"
-        self.extra_vector = None
-        self.country_fields = [
+        self.extra_vector: dict[str, object] | None = None
+        self.country_fields: list[dict[str, object]] = [
             {
                 "name": "country_code",
                 "type": "VarChar",
                 "params": [{"key": "max_length", "value": "2"}],
             }
         ]
-        self.upsert_count = None
-        self.upsert_ids = None
+        self.upsert_count: int | None = None
+        self.upsert_ids: Sequence[str | int] | None = None
         self.omit_upsert_ids = False
         self.write_error = 0
         self.ignore_delete = False
 
-    def __call__(self, request):
+    def __call__(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == "Bearer fake-zilliz-secret"
-        payload = json.loads(request.content)
+        payload = json_dict(request.content.decode("utf-8"))
         assert payload.pop("collectionName") == "products"
         route = request.url.path.removeprefix("/v2/vectordb/")
         self.requests.append(route)
+        data: object
         if route == "collections/describe":
-            fields = [
+            fields: list[dict[str, object]] = [
                 *self.country_fields,
                 {"name": "primary_key", "type": "Int64", "autoId": False, "primaryKey": True},
                 {
@@ -92,48 +94,58 @@ class CollectionStub:
             data = [{"count(*)": len(self.rows)}]
         elif route == "entities/get":
             assert payload["consistencyLevel"] == "Strong"
-            data = [
-                {field: self.rows[key][field] for field in payload["outputFields"]}
-                for key in payload["id"]
-                if key in self.rows
-            ]
+            output_fields = [str(f) for f in as_list(payload["outputFields"])]
+            get_rows: list[dict[str, object]] = []
+            for key_obj in as_list(payload["id"]):
+                assert isinstance(key_obj, int)
+                if key_obj in self.rows:
+                    get_rows.append({field: self.rows[key_obj][field] for field in output_fields})
+            data = get_rows
         elif self.write_error:
             return httpx.Response(
                 200, json={"code": self.write_error, "message": "private payload"}
             )
         elif route == "entities/delete":
             assert set(payload) == {"id"}
-            document_id = int(payload["id"])
+            raw_id = payload["id"]
+            assert isinstance(raw_id, (int, str))
+            document_id = int(raw_id)
             removed = None if self.ignore_delete else self.rows.pop(document_id, None)
             data = {"deleteCount": int(removed is not None)}
         else:
             assert route == "entities/upsert"
-            rows = payload["data"]
-            assert isinstance(rows, list) and rows
-            partial = payload.get("partialUpdate", False)
+            raw_rows = as_list(payload["data"])
+            assert raw_rows
+            rows = [as_dict(entry) for entry in raw_rows]
+            partial = bool(payload.get("partialUpdate", False))
             assert set(payload) <= {"data", "partialUpdate"}
             for row in rows:
+                pk = int_field(row, "primary_key")
                 if partial:
-                    self.rows[row["primary_key"]].update(row)
+                    self.rows[pk].update(row)
                 else:
-                    self.rows[row["primary_key"]] = dict(row)
+                    self.rows[pk] = dict(row)
             self.upserts.append(rows)
-            ids = (
+            ids: Sequence[str | int] = (
                 self.upsert_ids
                 if self.upsert_ids is not None
                 else [str(row["primary_key"]) for row in reversed(rows)]
             )
-            data = {
+            upsert_data: dict[str, object] = {
                 "upsertCount": len(rows) if self.upsert_count is None else self.upsert_count,
-                "upsertIds": ids,
+                "upsertIds": list(ids),
             }
             if self.omit_upsert_ids:
-                data.pop("upsertIds")
+                upsert_data.pop("upsertIds")
+            data = upsert_data
         return httpx.Response(200, json={"code": 0, "data": data})
 
 
+type _StubStore = tuple[CollectionStub, ZillizVectorStore]
+
+
 @pytest.fixture
-def stub_store():
+def stub_store() -> Iterator[_StubStore]:
     stub = CollectionStub()
     config = load_embedding_service_settings(ENV)
     with httpx.Client(transport=httpx.MockTransport(stub)) as client:
@@ -145,7 +157,7 @@ def stub_store():
         )
 
 
-def test_upsert_batch_writes_one_vector_column_in_one_request(stub_store):
+def test_upsert_batch_writes_one_vector_column_in_one_request(stub_store: _StubStore) -> None:
     stub, store = stub_store
     with pytest.raises(RemoteError, match="ZILLIZ_SCHEMA_MISMATCH"):
         store.upsert_batch([(1, "IL", make_vector())])
@@ -175,7 +187,9 @@ def test_upsert_batch_writes_one_vector_column_in_one_request(stub_store):
         [2**52 + 2, 2**52, 2**52 + 1],
     ],
 )
-def test_upsert_batch_accepts_out_of_order_returned_ids(stub_store, upsert_ids):
+def test_upsert_batch_accepts_out_of_order_returned_ids(
+    stub_store: _StubStore, upsert_ids: Sequence[str | int]
+) -> None:
     stub, store = stub_store
     store.validate_schema()
     stub.upsert_ids = upsert_ids
@@ -184,7 +198,7 @@ def test_upsert_batch_accepts_out_of_order_returned_ids(stub_store, upsert_ids):
     assert set(stub.rows) == {2**52, 2**52 + 1, 2**52 + 2}
 
 
-def test_upsert_batch_rejects_unconfirmed_count(stub_store):
+def test_upsert_batch_rejects_unconfirmed_count(stub_store: _StubStore) -> None:
     stub, store = stub_store
     store.validate_schema()
     stub.upsert_count = 1
@@ -193,7 +207,9 @@ def test_upsert_batch_rejects_unconfirmed_count(stub_store):
 
 
 @pytest.mark.parametrize("upsert_ids", [["1", "3"], ["1"], ["1", "2", "3"], []])
-def test_upsert_batch_rejects_mismatched_returned_ids(stub_store, upsert_ids):
+def test_upsert_batch_rejects_mismatched_returned_ids(
+    stub_store: _StubStore, upsert_ids: Sequence[str]
+) -> None:
     stub, store = stub_store
     store.validate_schema()
     stub.upsert_ids = upsert_ids
@@ -201,7 +217,7 @@ def test_upsert_batch_rejects_mismatched_returned_ids(stub_store, upsert_ids):
         store.upsert_batch([(1, "IL", make_vector()), (2, "IL", make_vector())])
 
 
-def test_upsert_batch_rejects_a_missing_returned_id_list(stub_store):
+def test_upsert_batch_rejects_a_missing_returned_id_list(stub_store: _StubStore) -> None:
     stub, store = stub_store
     store.validate_schema()
     stub.omit_upsert_ids = True
@@ -209,7 +225,7 @@ def test_upsert_batch_rejects_a_missing_returned_id_list(stub_store):
         store.upsert_batch([(1, "IL", make_vector()), (2, "IL", make_vector())])
 
 
-def test_single_upsert_writes_one_entity(stub_store):
+def test_single_upsert_writes_one_entity(stub_store: _StubStore) -> None:
     stub, store = stub_store
     store.validate_schema()
     vectors = make_vector(0.25)
@@ -224,7 +240,9 @@ def test_single_upsert_writes_one_entity(stub_store):
     assert stub.requests[-1] == "entities/upsert"
 
 
-def test_pilot_verifies_count_and_single_vector_dimension_with_strong_reads(stub_store):
+def test_pilot_verifies_count_and_single_vector_dimension_with_strong_reads(
+    stub_store: _StubStore,
+) -> None:
     stub, store = stub_store
     store.validate_schema()
     assert store.row_count() == 0
@@ -237,7 +255,7 @@ def test_pilot_verifies_count_and_single_vector_dimension_with_strong_reads(stub
     assert not store.verify_documents(ids)
 
 
-def test_delete_confirms_only_the_target_id_is_absent(stub_store):
+def test_delete_confirms_only_the_target_id_is_absent(stub_store: _StubStore) -> None:
     stub, store = stub_store
     retired, current = 2**52, 2**52 + 1
     with pytest.raises(RemoteError, match="ZILLIZ_SCHEMA_MISMATCH"):
@@ -253,7 +271,7 @@ def test_delete_confirms_only_the_target_id_is_absent(stub_store):
     assert set(stub.rows) == {current}
 
 
-def test_retag_source_and_retag_preserve_the_single_vector(stub_store):
+def test_retag_source_and_retag_preserve_the_single_vector(stub_store: _StubStore) -> None:
     stub, store = stub_store
     store.validate_schema()
     vectors = make_vector(0.25)
@@ -273,7 +291,7 @@ def test_retag_source_and_retag_preserve_the_single_vector(stub_store):
     assert stub.upserts[-1] == [{"primary_key": 7, "country_code": "ES"}]
 
 
-def test_retag_source_rejects_missing_or_wrong_width_vector(stub_store):
+def test_retag_source_rejects_missing_or_wrong_width_vector(stub_store: _StubStore) -> None:
     stub, store = stub_store
     store.validate_schema()
     with pytest.raises(RemoteError, match="ZILLIZ_RETAG_SOURCE_INVALID"):
@@ -287,7 +305,7 @@ def test_retag_source_rejects_missing_or_wrong_width_vector(stub_store):
         store.retag_source(7)
 
 
-def test_retag_rejects_a_changed_vector(stub_store):
+def test_retag_rejects_a_changed_vector(stub_store: _StubStore) -> None:
     stub, store = stub_store
     store.validate_schema()
     store.upsert_batch([(7, "IL", make_vector(0.25))])
@@ -297,43 +315,43 @@ def test_retag_rejects_a_changed_vector(stub_store):
         store.retag(7, "ES", before)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("auto_id", True),
-        ("dim", "512"),
-        ("metric", "L2"),
-        ("index_type", "IVF_FLAT"),
-        ("index_field", "vector2048"),
-        ("vector_name", "vector768"),
-        ("vector_type", "BinaryVector"),
-        (
-            "extra_vector",
+_SCHEMA_MISMATCH_CASES: list[tuple[str, object]] = [
+    ("auto_id", True),
+    ("dim", "512"),
+    ("metric", "L2"),
+    ("index_type", "IVF_FLAT"),
+    ("index_field", "vector2048"),
+    ("vector_name", "vector768"),
+    ("vector_type", "BinaryVector"),
+    (
+        "extra_vector",
+        {
+            "name": "vector2048",
+            "type": "FloatVector",
+            "params": [{"key": "dim", "value": "2048"}],
+        },
+    ),
+    ("country_fields", []),
+    ("country_fields", [{"name": "country_code", "type": "Int64"}]),
+    (
+        "country_fields",
+        [
             {
-                "name": "vector2048",
-                "type": "FloatVector",
-                "params": [{"key": "dim", "value": "2048"}],
-            },
-        ),
-        ("country_fields", []),
-        ("country_fields", [{"name": "country_code", "type": "Int64"}]),
-        (
-            "country_fields",
-            [
-                {
-                    "name": "country_code",
-                    "type": "VarChar",
-                    "params": [{"key": "max_length", "value": "1"}],
-                }
-            ],
-        ),
-        (
-            "country_fields",
-            [{"name": "country_code", "type": "VarChar", "params": []}],
-        ),
-    ],
-)
-def test_schema_mismatch_prevents_writes(stub_store, field, value):
+                "name": "country_code",
+                "type": "VarChar",
+                "params": [{"key": "max_length", "value": "1"}],
+            }
+        ],
+    ),
+    (
+        "country_fields",
+        [{"name": "country_code", "type": "VarChar", "params": []}],
+    ),
+]
+
+
+@pytest.mark.parametrize(("field", "value"), _SCHEMA_MISMATCH_CASES)
+def test_schema_mismatch_prevents_writes(stub_store: _StubStore, field: str, value: object) -> None:
     stub, store = stub_store
     setattr(stub, field, value)
     with pytest.raises(RemoteError, match="ZILLIZ_SCHEMA_MISMATCH") as error:
@@ -344,7 +362,7 @@ def test_schema_mismatch_prevents_writes(stub_store, field, value):
     assert "entities/upsert" not in stub.requests
 
 
-def test_configured_dimensions_must_match_the_vector_field():
+def test_configured_dimensions_must_match_the_vector_field() -> None:
     stub = CollectionStub()
     stub.dim = "512"
     config = load_vector_store_settings(ENV)
@@ -368,7 +386,9 @@ def test_configured_dimensions_must_match_the_vector_field():
 
 
 @pytest.mark.parametrize("country_code", ["il", "ESP", "\u00c9S"])
-def test_upsert_batch_rejects_noncanonical_country_before_http(stub_store, country_code):
+def test_upsert_batch_rejects_noncanonical_country_before_http(
+    stub_store: _StubStore, country_code: str
+) -> None:
     stub, store = stub_store
     store.validate_schema()
     with pytest.raises(RemoteError, match="ZILLIZ_COUNTRY_INVALID"):
@@ -384,7 +404,9 @@ def test_upsert_batch_rejects_noncanonical_country_before_http(stub_store, count
         (1, "retry", "ZILLIZ_WRITE_OR_READ_FAILED"),
     ],
 )
-def test_zilliz_application_errors_are_sanitized(stub_store, status, kind, code):
+def test_zilliz_application_errors_are_sanitized(
+    stub_store: _StubStore, status: int, kind: str, code: str
+) -> None:
     stub, store = stub_store
     store.validate_schema()
     stub.write_error = status
@@ -394,13 +416,13 @@ def test_zilliz_application_errors_are_sanitized(stub_store, status, kind, code)
 
 
 @pytest.mark.parametrize("name", ENV)
-def test_worker_configuration_requires_all_credentials_and_collection(name):
+def test_worker_configuration_requires_all_credentials_and_collection(name: str) -> None:
     settings = ENV | {name: ""}
     with pytest.raises(ConfigurationError, match=f"^{name} is required$"):
         load_embedding_service_settings(settings)
 
 
-def test_zilliz_config_redacts_endpoint_and_credentials():
+def test_zilliz_config_redacts_endpoint_and_credentials() -> None:
     config = load_embedding_service_settings(ENV)
     assert config.embedding_api_key == ENV["EMBEDDING_API_KEY"]
     assert "fake-" not in repr(config)
@@ -410,7 +432,7 @@ def test_zilliz_config_redacts_endpoint_and_credentials():
         load_embedding_service_settings(ENV | {"ZILLIZ_URI": "https://user:password@test.example"})
 
 
-def test_country_operations_can_load_only_zilliz_credentials():
+def test_country_operations_can_load_only_zilliz_credentials() -> None:
     config = load_vector_store_settings(
         {name: value for name, value in ENV.items() if name.startswith("ZILLIZ_")}
     )

@@ -1,5 +1,3 @@
-"""Provider-independent branch and file contracts; source URLs are never CLI input."""
-
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -8,7 +6,6 @@ from typing import Protocol
 
 
 def identifier_key(value: str) -> str:
-    """Numeric branch-ID padding is representation; never use for product codes."""
     return (value.lstrip("0") or "0") if value.isascii() and value.isdecimal() else value
 
 
@@ -78,7 +75,8 @@ class CatalogCandidate:
 
 
 class Provider(Protocol):
-    source_chain_id: str
+    @property
+    def source_chain_id(self) -> str: ...
 
     def list_branches(self) -> tuple[Branch, ...]: ...
     def iter_files(self) -> Iterator[PublishedFile]: ...

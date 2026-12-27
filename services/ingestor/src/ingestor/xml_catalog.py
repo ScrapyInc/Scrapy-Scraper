@@ -1,5 +1,3 @@
-"""Internal XML reader. Callers must exhaust it before accepting any catalog."""
-
 import io
 import re
 from collections.abc import Iterator
@@ -67,7 +65,8 @@ def iter_price_items(
                 if duplicate:
                     fields["__ambiguous_row__"] = "1"
                 element.clear()
-                container.remove(element)
+                if container is not None:
+                    container.remove(element)
                 yield fields
             stack.pop()
     except (ParseError, DefusedXmlException, ValueError, LookupError):

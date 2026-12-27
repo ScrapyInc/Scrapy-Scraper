@@ -1,7 +1,6 @@
-"""Validate and write to the existing Zilliz Cloud collection via REST v2."""
-
 import re
 from collections.abc import Sequence
+from typing import TypeGuard
 
 import httpx
 
@@ -17,14 +16,31 @@ def _schema_error() -> RemoteError:
     return RemoteError(_SCHEMA_ERROR, kind="pause")
 
 
-def _objects(value: object) -> list[dict]:
-    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+def _is_dict(value: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(value, dict)
+
+
+def _is_str_dict(value: object) -> TypeGuard[dict[str, object]]:
+    return _is_dict(value) and all(isinstance(key, str) for key in value)
+
+
+def _is_object_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _objects(value: object) -> list[dict[str, object]]:
+    if not _is_object_list(value):
         raise _schema_error()
-    return value
+    result: list[dict[str, object]] = []
+    for item in value:
+        if not _is_str_dict(item):
+            raise _schema_error()
+        result.append(item)
+    return result
 
 
 def _require_country(country_code: str) -> str:
-    if not isinstance(country_code, str) or not re.fullmatch(r"[A-Z]{2}", country_code):
+    if not re.fullmatch(r"[A-Z]{2}", country_code):
         raise RemoteError("ZILLIZ_COUNTRY_INVALID", kind="pause")
     return country_code
 
@@ -42,7 +58,7 @@ class ZillizVectorStore:
         token: str,
         collection: str,
         dimensions: int = CONTRACT.dimensions,
-    ):
+    ) -> None:
         self._client = client
         self._uri = uri
         self._token = token
@@ -50,7 +66,7 @@ class ZillizVectorStore:
         self._dimensions = dimensions
         self._validated = False
 
-    def _request(self, path: str, **params):
+    def _request(self, path: str, **params: object) -> object:
         try:
             response = post_json(
                 self._client,
@@ -77,7 +93,7 @@ class ZillizVectorStore:
     def validate_schema(self) -> None:
         self._validated = False
         schema = self._request("collections/describe")
-        if not isinstance(schema, dict) or schema.get("autoId") is not False:
+        if not _is_str_dict(schema) or schema.get("autoId") is not False:
             raise _schema_error()
         fields = _objects(schema.get("fields"))
         indexes = _objects(schema.get("indexes"))
@@ -93,13 +109,14 @@ class ZillizVectorStore:
         if len(countries) != 1 or countries[0].get("type") != "VarChar":
             raise _schema_error()
         params = countries[0].get("params")
-        if isinstance(params, dict):
-            lengths = [params.get("max_length")]
+        if _is_str_dict(params):
+            lengths: list[object] = [params.get("max_length")]
         else:
             lengths = [p.get("value") for p in _objects(params) if p.get("key") == "max_length"]
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,5}", str(lengths[0])):
             raise _schema_error()
-        if int(lengths[0]) < 2:
+        raw_length = lengths[0]
+        if not isinstance(raw_length, (int, str)) or int(raw_length) < 2:
             raise _schema_error()
 
         vectors = [field for field in fields if field.get("type") == "FloatVector"]
@@ -126,26 +143,29 @@ class ZillizVectorStore:
             raise _schema_error()
         self._validated = True
 
-    def _confirmed_upsert(self, rows: list[dict], *, partial: bool = False) -> None:
+    def _confirmed_upsert(self, rows: list[dict[str, object]], *, partial: bool = False) -> None:
         data = self._request(
             "entities/upsert",
             data=rows,
             **({"partialUpdate": True} if partial else {}),
         )
         expected_ids = {str(row["primary_key"]) for row in rows}
+        if not _is_str_dict(data):
+            raise RemoteError("ZILLIZ_UPSERT_UNCONFIRMED")
+        upsert_count = data.get("upsertCount")
+        upsert_ids = data.get("upsertIds")
         if (
-            not isinstance(data, dict)
-            or type(data.get("upsertCount")) is not int
-            or data["upsertCount"] != len(rows)
-            or not isinstance(data.get("upsertIds"), list)
-            or {str(value) for value in data["upsertIds"]} != expected_ids
+            type(upsert_count) is not int
+            or upsert_count != len(rows)
+            or not _is_object_list(upsert_ids)
+            or {str(value) for value in upsert_ids} != expected_ids
         ):
             raise RemoteError("ZILLIZ_UPSERT_UNCONFIRMED")
 
     def upsert_batch(self, entries: Sequence[tuple[int, str, Vectors | Sequence[float]]]) -> None:
         if not self._validated:
             raise _schema_error()
-        rows = [
+        rows: list[dict[str, object]] = [
             {
                 "primary_key": document_id,
                 "country_code": _require_country(country_code),
@@ -159,7 +179,7 @@ class ZillizVectorStore:
     def upsert(self, document_id: int, vectors: Vectors, *, country_code: str) -> None:
         self.upsert_batch([(document_id, country_code, vectors)])
 
-    def _get(self, ids: Sequence[int], *fields: str) -> dict[int, dict]:
+    def _get(self, ids: Sequence[int], *fields: str) -> dict[int, dict[str, object]]:
         wanted = {str(document_id): document_id for document_id in ids}
         rows = _objects(
             self._request(
@@ -169,7 +189,7 @@ class ZillizVectorStore:
                 consistencyLevel="Strong",
             )
         )
-        result = {}
+        result: dict[int, dict[str, object]] = {}
         for row in rows:
             key = wanted.get(str(row.get("primary_key")))
             if key is None or key in result or any(field not in row for field in fields):
@@ -178,22 +198,26 @@ class ZillizVectorStore:
         return result
 
     def countries(self, ids: Sequence[int]) -> dict[int, str | None]:
-        return {key: row["country_code"] for key, row in self._get(ids, "country_code").items()}
+        result: dict[int, str | None] = {}
+        for key, row in self._get(ids, "country_code").items():
+            country = row["country_code"]
+            if country is not None and not isinstance(country, str):
+                raise RemoteError("ZILLIZ_RESPONSE_INVALID")
+            result[key] = country
+        return result
 
-    def retag_source(self, document_id: int) -> dict:
+    def retag_source(self, document_id: int) -> dict[str, object]:
         if not self._validated:
             raise _schema_error()
         before = self._get([document_id], "country_code", _VECTOR_FIELD).get(document_id)
-        if (
-            before is None
-            or not isinstance(before[_VECTOR_FIELD], list)
-            or len(before[_VECTOR_FIELD]) != self._dimensions
-        ):
+        if before is None:
+            raise RemoteError("ZILLIZ_RETAG_SOURCE_INVALID")
+        vector = before[_VECTOR_FIELD]
+        if not _is_object_list(vector) or len(vector) != self._dimensions:
             raise RemoteError("ZILLIZ_RETAG_SOURCE_INVALID")
         return before
 
-    def retag(self, document_id: int, country_code: str, before: dict) -> None:
-        """Update only the country on an existing entity and verify the stored vector."""
+    def retag(self, document_id: int, country_code: str, before: dict[str, object]) -> None:
         if not self._validated:
             raise _schema_error()
         self._confirmed_upsert(
@@ -208,11 +232,10 @@ class ZillizVectorStore:
         if not self._validated:
             raise _schema_error()
         result = self._request("entities/delete", id=str(document_id))
-        if (
-            not isinstance(result, dict)
-            or type(result.get("deleteCount")) is not int
-            or result["deleteCount"] not in (0, 1)
-        ):
+        if not _is_str_dict(result):
+            raise RemoteError("ZILLIZ_DELETE_UNCONFIRMED")
+        delete_count = result.get("deleteCount")
+        if type(delete_count) is not int or delete_count not in (0, 1):
             raise RemoteError("ZILLIZ_DELETE_UNCONFIRMED")
         remaining = self._request(
             "entities/get",
@@ -235,9 +258,12 @@ class ZillizVectorStore:
                 consistencyLevel="Strong",
             )
         )
-        if len(data) != 1 or type(data[0].get("count(*)")) is not int:
+        if len(data) != 1:
             raise RemoteError("ZILLIZ_RESPONSE_INVALID")
-        return data[0]["count(*)"]
+        count = data[0].get("count(*)")
+        if type(count) is not int:
+            raise RemoteError("ZILLIZ_RESPONSE_INVALID")
+        return count
 
     def verify_documents(self, ids: tuple[int, int]) -> bool:
         data = _objects(
@@ -248,12 +274,12 @@ class ZillizVectorStore:
                 consistencyLevel="Strong",
             )
         )
-        return (
-            len(data) == 2
-            and {str(row.get("primary_key")) for row in data} == {str(doc_id) for doc_id in ids}
-            and all(
-                isinstance(row.get(_VECTOR_FIELD), list)
-                and len(row[_VECTOR_FIELD]) == self._dimensions
-                for row in data
-            )
-        )
+        if len(data) != 2 or {str(row.get("primary_key")) for row in data} != {
+            str(doc_id) for doc_id in ids
+        }:
+            return False
+        for row in data:
+            vector = row.get(_VECTOR_FIELD)
+            if not _is_object_list(vector) or len(vector) != self._dimensions:
+                return False
+        return True

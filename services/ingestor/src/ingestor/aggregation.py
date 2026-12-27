@@ -1,5 +1,3 @@
-"""Current-catalog reconciliation using at most three distinct branch observations."""
-
 from collections.abc import Sequence
 from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 
@@ -15,24 +13,31 @@ _MAX_PRICE = Decimal("9999999999.9999")
 _MAX_NUMERIC_DIGITS = 1000
 
 
+def _finite_exponent(price: Decimal) -> int | None:
+    if not price.is_finite():
+        return None
+    exponent = price.as_tuple().exponent
+    return exponent if isinstance(exponent, int) else None
+
+
 def average_price(prices: Sequence[Decimal]) -> Decimal:
     if not 1 <= len(prices) <= 3:
         raise SourceError("INVALID_SAMPLE_COUNT")
     if any(not price.is_finite() or price <= 0 for price in prices):
         raise SourceError("INVALID_PRICE")
-    # Bound hostile exponent/coefficient work; fail the product rather than
-    # approximate its contribution or allocate an arbitrarily large context.
-    if any(
-        len(price.as_tuple().digits) > _MAX_NUMERIC_DIGITS
-        or abs(price.as_tuple().exponent) > _MAX_NUMERIC_DIGITS
-        for price in prices
-    ):
-        raise SourceError("NUMERIC_LIMIT")
-    scale = max(0, max(-price.as_tuple().exponent for price in prices))
+    exponents: list[int] = []
+    for price in prices:
+        exponent = _finite_exponent(price)
+        if (
+            exponent is None
+            or len(price.as_tuple().digits) > _MAX_NUMERIC_DIGITS
+            or abs(exponent) > _MAX_NUMERIC_DIGITS
+        ):
+            raise SourceError("NUMERIC_LIMIT")
+        exponents.append(exponent)
+    scale = max(0, max(-exp for exp in exponents))
     precision = max(40, max(price.adjusted() for price in prices) + scale + 12)
     with localcontext(Context(prec=precision, rounding=ROUND_HALF_UP)):
-        # With <=3 finite decimal operands, these guard digits also keep a
-        # repeating quotient from crossing a four-place half-way boundary.
         result = (sum(prices, Decimal(0)) / len(prices)).quantize(
             _QUANTUM,
             rounding=ROUND_HALF_UP,
@@ -42,12 +47,7 @@ def average_price(prices: Sequence[Decimal]) -> Decimal:
     return result
 
 
-def aggregate_catalogs(
-    catalogs: Sequence[ParsedCatalog],
-    *,
-    chain_id: str,
-    logger: Logger | None = None,
-) -> AggregationResult:
+def _validate_catalogs(catalogs: Sequence[ParsedCatalog], chain_id: str) -> None:
     if chain_id in DEFERRED_CHAIN_IDS:
         raise SourceError("SOURCE_DEFERRED")
     if len(catalogs) > 3:
@@ -60,8 +60,19 @@ def aggregate_catalogs(
         raise SourceError("MIXED_SOURCE_CHAINS")
     if any(catalog.source_updated_at.utcoffset() is None for catalog in catalogs):
         raise SourceError("INVALID_SOURCE_TIME")
+
+
+def aggregate_catalogs(
+    catalogs: Sequence[ParsedCatalog],
+    *,
+    chain_id: str,
+    logger: Logger | None = None,
+) -> AggregationResult:
+    _validate_catalogs(catalogs, chain_id)
     observations: dict[str, list[tuple[ParsedCatalog, ProductObservation]]] = {}
-    conflicts = set().union(*(catalog.conflicting_codes for catalog in catalogs))
+    conflicts: set[str] = set()
+    for catalog in catalogs:
+        conflicts.update(catalog.conflicting_codes)
     for catalog in catalogs:
         codes: set[str] = set()
         for row in catalog.products:
@@ -70,11 +81,9 @@ def aggregate_catalogs(
             codes.add(row.item_code)
             if row.item_code not in conflicts:
                 observations.setdefault(row.item_code, []).append((catalog, row))
-    products = []
+    products: list[AggregatedProduct] = []
     invalid_prices = missing_packages = 0
     for code, contributing in sorted(observations.items()):
-        # Catalog publication is observation time; the item's price-change time
-        # does not describe when its current name/manufacturer was observed.
         contributing.sort(key=lambda pair: pair[0].branch)
         contributing.sort(key=lambda pair: pair[0].source_updated_at, reverse=True)
         _, metadata = contributing[0]

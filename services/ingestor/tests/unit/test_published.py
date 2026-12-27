@@ -1,4 +1,5 @@
 import gzip
+from collections.abc import Callable
 from dataclasses import replace
 from time import monotonic
 
@@ -9,9 +10,10 @@ from ingestor.config import load_settings
 from ingestor.providers.http import BoundedClient
 from ingestor.providers.published import PublishedProvider
 from ingestor.providers.stream import SourceError
+from tests.helpers import as_dict, as_list, json_dict, str_field
 
 
-def roster(chain="7290058140886", sub="001"):
+def roster(chain: str = "7290058140886", sub: str = "001") -> bytes:
     return (
         f"<Root><ChainId>{chain}</ChainId><SubChains><SubChain><SubChainId>{sub}</SubChainId>"
         "<Stores><Store><StoreId>007</StoreId><StoreType>1</StoreType></Store>"
@@ -20,7 +22,7 @@ def roster(chain="7290058140886", sub="001"):
     ).encode()
 
 
-def provider(chain, handler, **kwargs):
+def provider(chain: str, handler: Callable[[httpx.Request], httpx.Response]) -> PublishedProvider:
     client = BoundedClient(
         allowed_hosts=frozenset(
             {
@@ -35,11 +37,11 @@ def provider(chain, handler, **kwargs):
         max_bytes=1000000,
         transport=httpx.MockTransport(handler),
     )
-    return PublishedProvider(chain, load_settings({}), monotonic() + 60, client=client, **kwargs)
+    return PublishedProvider(chain, load_settings({}), monotonic() + 60, client=client)
 
 
-def cerberus_handler(*, bad=None):
-    def handler(request):
+def cerberus_handler(*, bad: str | None = None) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/login":
             return httpx.Response(200, text='<meta name="csrftoken" content="first">')
         if request.url.path == "/login/user":
@@ -61,7 +63,7 @@ def cerberus_handler(*, bad=None):
             subset = names[start : start + 1]
             if bad == "empty" and start:
                 subset = []
-            total = len(names) + (1 if bad == "total" and start else 0)
+            total: int | float = len(names) + (1 if bad == "total" and start else 0)
             if bad == "fraction":
                 total += 0.5
             return httpx.Response(
@@ -79,7 +81,7 @@ def cerberus_handler(*, bad=None):
     return handler
 
 
-def shufersal_roster():
+def shufersal_roster() -> bytes:
     return (
         b"<Chain><ChainID>7290027600007</ChainID>"
         b"<LastUpdateDate>2026-11-01</LastUpdateDate>"
@@ -91,14 +93,14 @@ def shufersal_roster():
     )
 
 
-def shufersal_blob(name):
+def shufersal_blob(name: str) -> str:
     return (
         "https://pricesprodpublic.blob.core.windows.net/pricefull/"
         f"{name}?sv=2014-02-14&amp;sr=b&amp;sig=test"
     )
 
 
-def shufersal_page(*, cat, page, bad=None):
+def shufersal_page(*, cat: int, page: int, bad: str | None = None) -> str:
     if cat == 5:
         if bad == "no-stores":
             return "<html><body></body></html>"
@@ -129,8 +131,8 @@ def shufersal_page(*, cat, page, bad=None):
     return f"<html><body>{links}</body></html>"
 
 
-def shufersal_handler(*, bad=None):
-    def handler(request):
+def shufersal_handler(*, bad: str | None = None) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host.endswith("blob.core.windows.net"):
             if request.url.path.endswith("Stores7290027600007-000-20261101-020.gz"):
                 return httpx.Response(200, content=gzip.compress(shufersal_roster()))
@@ -149,11 +151,11 @@ def shufersal_handler(*, bad=None):
     return handler
 
 
-def test_shufersal_follows_advertised_last_page_and_maps_roster_identities():
-    pages = []
+def test_shufersal_follows_advertised_last_page_and_maps_roster_identities() -> None:
+    pages: list[str] = []
     base = shufersal_handler()
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/FileObject/UpdateCategory":
             pages.append(request.url.params["page"])
         return base(request)
@@ -171,23 +173,23 @@ def test_shufersal_follows_advertised_last_page_and_maps_roster_identities():
 
 
 @pytest.mark.parametrize("bad", ["empty", "repeat", "grow"])
-def test_shufersal_rejects_incomplete_or_changing_listings(bad):
+def test_shufersal_rejects_incomplete_or_changing_listings(bad: str) -> None:
     with provider("shufersal", shufersal_handler(bad=bad)) as source:
         with pytest.raises(SourceError, match="INCOMPLETE_LISTING"):
             source.list_branches()
 
 
-def test_shufersal_requires_a_nonempty_listing_for_every_category():
+def test_shufersal_requires_a_nonempty_listing_for_every_category() -> None:
     with provider("shufersal", shufersal_handler(bad="no-stores")) as source:
         with pytest.raises(SourceError, match="INCOMPLETE_LISTING"):
             source.list_branches()
 
 
-def test_cerberus_consumes_all_reported_pages_once_and_caches_complete_inventory():
-    calls = []
+def test_cerberus_consumes_all_reported_pages_once_and_caches_complete_inventory() -> None:
+    calls: list[httpx.Request] = []
     base = cerberus_handler()
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
         return base(request)
 
@@ -203,16 +205,16 @@ def test_cerberus_consumes_all_reported_pages_once_and_caches_complete_inventory
 
 
 @pytest.mark.parametrize("bad", ["repeat", "empty", "total", "fraction"])
-def test_cerberus_rejects_incomplete_or_changing_listings_before_sampling(bad):
+def test_cerberus_rejects_incomplete_or_changing_listings_before_sampling(bad: str) -> None:
     with provider("rami-levy", cerberus_handler(bad=bad)) as source:
         with pytest.raises(SourceError, match="INCOMPLETE_LISTING"):
             source.list_branches()
 
 
-def test_failed_authentication_is_not_retried():
-    calls = []
+def test_failed_authentication_is_not_retried() -> None:
+    calls: list[httpx.Request] = []
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
         return httpx.Response(200, text="not a login page")
 
@@ -222,8 +224,8 @@ def test_failed_authentication_is_not_retried():
     assert len(calls) == 1
 
 
-def test_laib_full_snapshot_and_fourteen_digit_stores_time():
-    def handler(request):
+def test_laib_full_snapshot_and_fourteen_digit_stores_time() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("getfiles"):
             return httpx.Response(
                 200,
@@ -242,8 +244,8 @@ def test_laib_full_snapshot_and_fourteen_digit_stores_time():
         assert len(tuple(source.iter_files())) == 1
 
 
-def test_hatzi_follows_advertised_pages_and_preserves_blob_links():
-    def handler(request):
+def test_hatzi_follows_advertised_pages_and_preserves_blob_links() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host.endswith("blob.core.windows.net"):
             return httpx.Response(200, content=roster("7290700100008", "000"))
         kind, page = request.url.params["t"], request.url.params["p"]
@@ -263,8 +265,8 @@ def test_hatzi_follows_advertised_pages_and_preserves_blob_links():
         assert len(tuple(source.iter_files())) == 2
 
 
-def test_explicit_subchain_mismatch_cannot_fall_back_to_a_unique_store_number():
-    def handler(request):
+def test_explicit_subchain_mismatch_cannot_fall_back_to_a_unique_store_number() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("getfiles"):
             return httpx.Response(
                 200,
@@ -283,10 +285,15 @@ def test_explicit_subchain_mismatch_cannot_fall_back_to_a_unique_store_number():
             source.list_branches()
 
 
-def test_deferred_sources_fail_before_network_client_creation(monkeypatch):
+def test_deferred_sources_fail_before_network_client_creation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from ingestor.providers import published
 
-    monkeypatch.setattr(published, "BoundedClient", lambda **kw: pytest.fail("client created"))
+    def forbidden(**_kw: object) -> object:
+        pytest.fail("client created")
+
+    monkeypatch.setattr(published, "BoundedClient", forbidden)
     with pytest.raises(SourceError, match="SOURCE_DEFERRED"):
         PublishedProvider("carrefour", load_settings({}), monotonic() + 60)
 
@@ -294,19 +301,27 @@ def test_deferred_sources_fail_before_network_client_creation(monkeypatch):
 @pytest.mark.parametrize(
     "chain,source_id", [("yochananof", "7290803800003"), ("tiv-taam", "7290873255550")]
 )
-def test_only_documented_publishers_map_roster_subchain_to_catalog_zero(chain, source_id):
+def test_only_documented_publishers_map_roster_subchain_to_catalog_zero(
+    chain: str, source_id: str
+) -> None:
     base = cerberus_handler()
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith(".xml"):
             return httpx.Response(200, content=roster(source_id))
         response = base(request)
         if request.url.path == "/file/json/dir":
-            payload = response.json()
-            for row in payload["aaData"]:
+            payload = json_dict(response.text)
+            rows: list[dict[str, object]] = []
+            for entry in as_list(payload["aaData"]):
+                row = as_dict(entry)
                 row["fname"] = (
-                    row["fname"].replace("7290058140886", source_id).replace("-001-", "-000-")
+                    str_field(row, "fname")
+                    .replace("7290058140886", source_id)
+                    .replace("-001-", "-000-")
                 )
+                rows.append(row)
+            payload["aaData"] = rows
             return httpx.Response(200, json=payload)
         return response
 
@@ -316,8 +331,8 @@ def test_only_documented_publishers_map_roster_subchain_to_catalog_zero(chain, s
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
-def test_missing_filename_subchain_uses_only_a_unique_roster_match(ambiguous):
-    def handler(request):
+def test_missing_filename_subchain_uses_only_a_unique_roster_match(ambiguous: bool) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("getfiles"):
             return httpx.Response(
                 200,
@@ -347,20 +362,45 @@ def test_missing_filename_subchain_uses_only_a_unique_roster_match(ambiguous):
             assert next(source.iter_files()).identity.subchain_id == "001"
 
 
-def test_roster_and_catalog_download_path_never_writes_files(monkeypatch):
+def test_roster_and_catalog_download_path_never_writes_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import builtins
+    from os import PathLike
     from pathlib import Path
 
     original = builtins.open
 
-    def guard(file, mode="r", *args, **kwargs):
+    def guard(
+        file: str | bytes | PathLike[str] | PathLike[bytes] | int,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+        closefd: bool = True,
+    ) -> object:
         if any(flag in mode for flag in "wax+"):
             pytest.fail("raw download attempted a filesystem write")
-        return original(file, mode, *args, **kwargs)
+        return original(
+            file,
+            mode,
+            buffering=buffering,
+            encoding=encoding,
+            errors=errors,
+            newline=newline,
+            closefd=closefd,
+        )
+
+    def forbidden_bytes(*_args: object, **_kwargs: object) -> object:
+        pytest.fail("raw bytes write")
+
+    def forbidden_text(*_args: object, **_kwargs: object) -> object:
+        pytest.fail("raw text write")
 
     monkeypatch.setattr(builtins, "open", guard)
-    monkeypatch.setattr(Path, "write_bytes", lambda *args, **kwargs: pytest.fail("raw bytes write"))
-    monkeypatch.setattr(Path, "write_text", lambda *args, **kwargs: pytest.fail("raw text write"))
+    monkeypatch.setattr(Path, "write_bytes", forbidden_bytes)
+    monkeypatch.setattr(Path, "write_text", forbidden_text)
     with provider("rami-levy", cerberus_handler()) as source:
         source.list_branches()
         assert source.download(next(source.iter_files())) == b"catalog"

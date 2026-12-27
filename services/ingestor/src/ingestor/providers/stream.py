@@ -1,5 +1,3 @@
-"""Bounded source handling. Raw payloads never leave process memory."""
-
 import gzip
 import io
 import zipfile
@@ -7,7 +5,7 @@ import zlib
 
 
 class SourceError(Exception):
-    """Stable public failure code, independent of source bodies and credentials."""
+    pass
 
 
 def decompress(payload: bytes, *, limit: int) -> bytes:

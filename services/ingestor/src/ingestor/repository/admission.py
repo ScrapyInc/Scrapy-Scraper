@@ -1,5 +1,3 @@
-"""Atomic reservations and dispatch outcomes; never sends a workflow request."""
-
 from datetime import timedelta
 from uuid import UUID, uuid4
 
@@ -8,9 +6,9 @@ from psycopg.pq import TransactionStatus
 
 from ..logging.types import Logger
 from ..runs.admission import AdmissionError, AdmittedRun, validate_request
+from .connection import clock_timestamp, require_str
 from .recovery import reconcile_for_admission
 
-# Preserve the advisory lock keys used by older writers during rollout.
 _LEGACY_CHAIN_LOCKS = {
     "carrefour": 0,
     "hatzi-hinam": 1,
@@ -25,12 +23,12 @@ _LEGACY_CHAIN_LOCKS = {
 }
 
 
-def _require_idle(connection: psycopg.Connection) -> None:
+def require_idle(connection: psycopg.Connection) -> None:
     if not connection.autocommit or connection.info.transaction_status != TransactionStatus.IDLE:
         raise AdmissionError("AUTOCOMMIT_CONNECTION_REQUIRED")
 
 
-def _timeouts(connection: psycopg.Connection) -> None:
+def set_local_timeouts(connection: psycopg.Connection) -> None:
     connection.execute("SET LOCAL lock_timeout = '5s'")
     connection.execute("SET LOCAL statement_timeout = '15s'")
 
@@ -41,13 +39,12 @@ def available_refresh_chains(
     *,
     logger: Logger,
 ) -> tuple[str, ...]:
-    """Filter known requested chains against the database before refresh admission."""
     chains = validate_request(chains, "MANUAL")
     available = connection.execute(
         "SELECT id FROM public.chains WHERE id=ANY(%s) AND enabled ORDER BY id",
         (list(chains),),
     ).fetchall()
-    selected = tuple(row[0] for row in available)
+    selected = tuple(require_str(row[0]) for row in available)
     for chain in chains:
         if chain not in selected:
             logger.warn(
@@ -65,21 +62,17 @@ def admit_run(
     *,
     origin: str = "MANUAL",
 ) -> AdmittedRun:
-    """Commit all reservations or none; caller owns a dedicated idle connection.
-
-    Active runs for disjoint chain sets coexist. Abandoned runs overlapping this
-    request are reconciled in the same transaction before new reservation.
-    """
     chains = validate_request(chains, origin)
-    _require_idle(connection)
+    require_idle(connection)
     with connection.transaction():
-        return _admit_in_transaction(connection, chains, origin)
+        return admit_in_transaction(connection, chains, origin)
 
 
-def _admit_in_transaction(connection, chains, origin):
-    """Compose admission with a caller-owned transaction and validated inputs."""
+def admit_in_transaction(
+    connection: psycopg.Connection, chains: tuple[str, ...], origin: str
+) -> AdmittedRun:
     run_id, pending_token = uuid4(), uuid4()
-    _timeouts(connection)
+    set_local_timeouts(connection)
     for chain in chains:
         if chain in _LEGACY_CHAIN_LOCKS:
             connection.execute(
@@ -93,10 +86,10 @@ def _admit_in_transaction(connection, chains, origin):
         "SELECT id FROM public.chains WHERE id=ANY(%s) AND enabled ORDER BY id",
         (list(chains),),
     ).fetchall()
-    if tuple(row[0] for row in enabled) != chains:
+    if tuple(require_str(row[0]) for row in enabled) != chains:
         raise AdmissionError("CHAIN_DISABLED")
     reconcile_for_admission(connection, chains)
-    now = connection.execute("SELECT clock_timestamp()").fetchone()[0]
+    now = clock_timestamp(connection)
     connection.execute(
         "INSERT INTO public.refresh_runs"
         "(id,origin,requested_chains,created_at,dispatch_state) VALUES (%s,%s,%s,%s,%s)",
@@ -125,17 +118,11 @@ def _admit_in_transaction(connection, chains, origin):
 
 
 def record_dispatch(connection: psycopg.Connection, run_id: UUID, outcome: str) -> bool:
-    """Persist a definite/uncertain delivery result, without undoing worker claim.
-
-    Returns false for missing, claimed, terminal, scheduled, duplicate or stale
-    notifications. Acknowledgement cannot subsequently become uncertainty or
-    rejection. A later definite result may resolve an uncertain dispatch.
-    """
     if outcome not in ("ACKNOWLEDGED", "UNCERTAIN", "REJECTED"):
         raise AdmissionError("INVALID_DISPATCH_STATE")
-    _require_idle(connection)
+    require_idle(connection)
     with connection.transaction():
-        _timeouts(connection)
+        set_local_timeouts(connection)
         row = connection.execute(
             "SELECT status,dispatch_state FROM public.refresh_runs WHERE id=%s FOR UPDATE",
             (run_id,),
@@ -150,7 +137,7 @@ def record_dispatch(connection: psycopg.Connection, run_id: UUID, outcome: str) 
                 (outcome, run_id),
             )
         else:
-            now = connection.execute("SELECT clock_timestamp()").fetchone()[0]
+            now = clock_timestamp(connection)
             connection.execute(
                 "UPDATE public.refresh_run_chains SET status='FAILED',finished_at=%s,"
                 "error_code='DISPATCH_REJECTED' WHERE run_id=%s AND status='PENDING'",

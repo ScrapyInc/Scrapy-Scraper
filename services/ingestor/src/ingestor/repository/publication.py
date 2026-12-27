@@ -1,5 +1,3 @@
-"""Replace one current catalog and record its outcome under transactional fencing."""
-
 import json
 import re
 from datetime import datetime, timedelta
@@ -16,38 +14,58 @@ from ..logging.types import Logger
 from ..normalization import tokenize
 from ..runs.ownership import OwnershipError, RunOwnership
 from ..xml_items import XML_COLUMNS, XmlProduct
-from .admission import _timeouts
+from .admission import set_local_timeouts
+from .connection import (
+    clock_timestamp,
+    require_datetime,
+    require_str,
+    require_str_list,
+    require_uuid,
+)
 from .embeddings import lock_catalog, reconcile_publication, retire_removed
 
-_INSERT_COLUMNS = (
-    "country_code",
-    "chain_id",
-    *XML_COLUMNS,
-    "sample_count",
-    "subchain_id",
-    "store_id",
-    "name_tokens",
-    "updated_at",
-    "run_id",
-)
 _INSERT = (
     "INSERT INTO public.products ("
-    + ",".join(_INSERT_COLUMNS)
-    + ") VALUES ("
-    + ",".join(["%s"] * len(_INSERT_COLUMNS))
-    + ")"
+    "country_code,chain_id,"
+    "price_update_time,item_code,last_sale_date_time,item_type,item_name,"
+    "manufacture_name,manufacture_country,manufacture_item_description,"
+    "unit_qty,quantity,unit_of_measure,b_is_weighted,qty_in_package,"
+    "item_price,unit_of_measure_price,allow_discount,item_status,is_weighted,"
+    "sample_count,subchain_id,store_id,name_tokens,updated_at,run_id"
+    ") VALUES ("
+    "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s"
+    ")"
 )
+
+type _PreparedRow = tuple[object, ...]
 
 
 class PublicationError(Exception):
-    """Static publication diagnostic without product data or SQL details."""
+    pass
+
+
+_PUBLISH_FAILURE_TYPES = (
+    PublicationError,
+    OwnershipError,
+    psycopg.Error,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+)
 
 
 def _aware(value: datetime | None) -> bool:
     return isinstance(value, datetime) and value.utcoffset() is not None
 
 
-def _prepare(collection: ChainCollection):
+def _opaque(value: object) -> object:
+    return value
+
+
+def _prepare(
+    collection: ChainCollection,
+) -> tuple[list[_PreparedRow], dict[str, dict[str, str]], Jsonb]:
     result = collection.aggregation
     attempted, successful = collection.attempted_branches, collection.successful_branches
     counters = (
@@ -59,8 +77,7 @@ def _prepare(collection: ChainCollection):
         collection.failed_attempt_count,
     )
     if (
-        not isinstance(result.products, tuple)
-        or not 0 <= len(successful) <= 3
+        not 0 <= len(successful) <= 3
         or not len(successful) <= len(attempted) <= 9
         or len(set(attempted)) != len(attempted)
         or len(set(successful)) != len(successful)
@@ -86,7 +103,8 @@ def _prepare(collection: ChainCollection):
         raise PublicationError("INVALID_PUBLICATION")
     if result.products and not _aware(result.source_updated_at):
         raise PublicationError("INVALID_PUBLICATION")
-    rows = []
+    rows: list[_PreparedRow] = []
+    product_fields: dict[str, dict[str, str]] = {}
     for product in result.products:
         if (
             not isinstance(product, XmlProduct)
@@ -94,9 +112,9 @@ def _prepare(collection: ChainCollection):
             or type(product.sample_count) is not int
             or not 1 <= product.sample_count <= len(successful)
             or product.selected_branch not in successful
-            or not isinstance(product.fields, dict)
             or any(
-                not isinstance(k, str) or not isinstance(v, str) for k, v in product.fields.items()
+                not isinstance(_opaque(key), str) or not isinstance(_opaque(val), str)
+                for key, val in product.fields.items()
             )
             or product.fields.get("item_code") != product.item_code
             or not product.item_code
@@ -112,48 +130,67 @@ def _prepare(collection: ChainCollection):
                 list(tokenize(product.fields.get("item_name", ""))),
             )
         )
-    return rows, Jsonb(sampled)
+        product_fields[product.item_code] = product.fields
+    return rows, product_fields, Jsonb(sampled)
 
 
-def _check_lease(connection, owner, chain_id, started_at):
+def _check_lease(
+    connection: psycopg.Connection,
+    owner: RunOwnership,
+    chain_id: str,
+    started_at: datetime,
+) -> datetime:
     lease = connection.execute(
         "SELECT run_id,owner_token,expires_at FROM public.chain_leases "
         "WHERE chain_id=%s FOR UPDATE",
         (chain_id,),
     ).fetchone()
-    now = connection.execute("SELECT clock_timestamp()").fetchone()[0]
+    now = clock_timestamp(connection)
     if min(owner.deadline, started_at + timedelta(minutes=45)) <= now:
         raise OwnershipError("RUN_DEADLINE_EXCEEDED")
-    if lease is None or lease[0] != owner.run_id or lease[1] != owner.token or lease[2] <= now:
+    if (
+        lease is None
+        or require_uuid(lease[0]) != owner.run_id
+        or require_uuid(lease[1]) != owner.token
+        or require_datetime(lease[2]) <= now
+    ):
         raise OwnershipError("LEASE_LOST")
     return now
 
 
-def _lock_chain(connection, owner, chain_id):
+def _lock_chain(
+    connection: psycopg.Connection, owner: RunOwnership, chain_id: str
+) -> tuple[datetime, datetime]:
     run = connection.execute(
         "SELECT status,requested_chains,started_at FROM public.refresh_runs WHERE id=%s FOR UPDATE",
         (owner.run_id,),
     ).fetchone()
-    if run is None or run[0] != "RUNNING" or tuple(sorted(run[1])) != owner.chains:
+    if (
+        run is None
+        or require_str(run[0]) != "RUNNING"
+        or tuple(sorted(require_str_list(run[1]))) != owner.chains
+    ):
         raise OwnershipError("LEASE_LOST")
+    started_at = require_datetime(run[2])
     state = connection.execute(
         "SELECT status FROM public.refresh_run_chains WHERE run_id=%s AND chain_id=%s FOR UPDATE",
         (owner.run_id, chain_id),
     ).fetchone()
     if state is None or chain_id not in owner.chains:
         raise PublicationError("UNAUTHORIZED_CHAIN")
-    if state[0] not in ("PENDING", "RUNNING"):
+    if require_str(state[0]) not in ("PENDING", "RUNNING"):
         raise PublicationError("CHAIN_ALREADY_FINISHED")
-    return run[2], _check_lease(connection, owner, chain_id, run[2])
+    return started_at, _check_lease(connection, owner, chain_id, started_at)
 
 
-def _extend_lease(connection, owner, chain_id, run_started_at, now, lease_seconds):
-    """Refresh the lease inside the publication transaction.
-
-    A bulk insert can outlive the heartbeat interval while holding the lease row
-    lock, so the heartbeat cannot renew it. Extending here keeps the lease valid
-    for the insert without weakening the final fencing check.
-    """
+def _extend_lease(
+    connection: psycopg.Connection,
+    owner: RunOwnership,
+    chain_id: str,
+    run_started_at: datetime,
+    now: datetime,
+    lease_seconds: int,
+) -> datetime:
     expires_at = min(
         owner.deadline,
         run_started_at + timedelta(minutes=45),
@@ -166,22 +203,164 @@ def _extend_lease(connection, owner, chain_id, run_started_at, now, lease_second
         "WHERE chain_id=%s AND run_id=%s AND owner_token=%s RETURNING expires_at",
         (now, expires_at, chain_id, owner.run_id, owner.token),
     ).fetchone()
-    if updated is None or updated[0] <= now:
+    if updated is None or require_datetime(updated[0]) <= now:
         raise OwnershipError("LEASE_LOST")
     return now
 
 
 def start_chain(connection: psycopg.Connection, owner: RunOwnership, chain_id: str) -> None:
-    """Record actual collection start only while ownership is valid."""
     if not connection.autocommit or connection.info.transaction_status != TransactionStatus.IDLE:
         raise PublicationError("AUTOCOMMIT_CONNECTION_REQUIRED")
     with connection.transaction():
-        _timeouts(connection)
+        set_local_timeouts(connection)
         _, now = _lock_chain(connection, owner, chain_id)
         connection.execute(
             "UPDATE public.refresh_run_chains SET status='RUNNING',"
             "started_at=coalesce(started_at,%s) WHERE run_id=%s AND chain_id=%s",
             (now, owner.run_id, chain_id),
+        )
+
+
+def _validate_publish_request(
+    connection: psycopg.Connection,
+    owner: RunOwnership,
+    collection: ChainCollection,
+    failure_code: str | None,
+    lease_seconds: int,
+) -> None:
+    result = collection.aggregation
+    if type(lease_seconds) is not int or not 1 <= lease_seconds <= 300:
+        raise PublicationError("INVALID_PUBLICATION")
+    if not connection.autocommit or connection.info.transaction_status != TransactionStatus.IDLE:
+        raise PublicationError("AUTOCOMMIT_CONNECTION_REQUIRED")
+    if result.chain_id not in owner.chains:
+        raise PublicationError("UNAUTHORIZED_CHAIN")
+    if failure_code is not None and (
+        result.can_publish or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", failure_code)
+    ):
+        raise PublicationError("INVALID_FAILURE_CODE")
+
+
+def _replace_catalog_products(
+    connection: psycopg.Connection,
+    owner: RunOwnership,
+    chain_id: str,
+    rows: list[_PreparedRow],
+    product_fields: dict[str, dict[str, str]],
+    now: datetime,
+    feed: Feed | None,
+    contract: EmbeddingContract,
+) -> None:
+    resolved_feed = (
+        feed if feed is not None else next((entry for entry in FEEDS if entry.id == chain_id), None)
+    )
+    if resolved_feed is None or resolved_feed.chain_id != chain_id:
+        raise PublicationError("INVALID_PUBLICATION_FEED")
+    lock_catalog(connection, chain_id)
+    identity = connection.execute(
+        "SELECT country_code FROM public.chains WHERE id=%s FOR NO KEY UPDATE",
+        (chain_id,),
+    ).fetchone()
+    if identity is None or identity[0] is None or identity[0] != resolved_feed.country_code:
+        raise PublicationError("CATALOG_COUNTRY_MISMATCH")
+    connection.execute("DELETE FROM public.products WHERE chain_id=%s", (chain_id,))
+    with connection.cursor() as cursor:
+        cursor.executemany(
+            _INSERT, ((resolved_feed.country_code, *row, now, owner.run_id) for row in rows)
+        )
+    retire_removed(connection, chain_id)
+    reconcile_publication(connection, chain_id, product_fields, contract=contract)
+
+
+def _commit_publication(
+    connection: psycopg.Connection,
+    owner: RunOwnership,
+    collection: ChainCollection,
+    *,
+    feed: Feed | None,
+    failure_code: str | None,
+    lease_seconds: int,
+    contract: EmbeddingContract,
+) -> tuple[list[_PreparedRow], datetime]:
+    _validate_publish_request(connection, owner, collection, failure_code, lease_seconds)
+    result = collection.aggregation
+    rows, product_fields, sampled = _prepare(collection)
+    with connection.transaction():
+        set_local_timeouts(connection)
+        run_started_at, now = _lock_chain(connection, owner, result.chain_id)
+        now = _extend_lease(connection, owner, result.chain_id, run_started_at, now, lease_seconds)
+        if result.can_publish:
+            _replace_catalog_products(
+                connection,
+                owner,
+                result.chain_id,
+                rows,
+                product_fields,
+                now,
+                feed,
+                contract,
+            )
+        finished_at = clock_timestamp(connection)
+        if result.can_publish:
+            connection.execute(
+                "UPDATE public.chains SET current_run_id=%s,catalog_updated_at=%s,"
+                "source_updated_at=%s,product_count=%s WHERE id=%s",
+                (
+                    owner.run_id,
+                    finished_at,
+                    result.source_updated_at,
+                    len(rows),
+                    result.chain_id,
+                ),
+            )
+        error_code = (
+            None
+            if result.can_publish
+            else (
+                failure_code
+                or (
+                    "NO_SUCCESSFUL_BRANCHES"
+                    if not result.successful_branch_count
+                    else "NO_PUBLISHABLE_PRODUCTS"
+                )
+            )
+        )
+        connection.execute(
+            "UPDATE public.refresh_run_chains SET status=%s,attempt_count=%s,"
+            "successful_branch_count=%s,sampled_branch_ids=%s,product_count=%s,invalid_row_count=%s,"
+            "conflict_count=%s,source_updated_at=%s,error_code=%s,error_message=NULL,"
+            "started_at=coalesce(started_at,%s),finished_at=%s WHERE run_id=%s AND chain_id=%s",
+            (
+                "SUCCEEDED" if result.can_publish else "FAILED",
+                len(collection.attempted_branches),
+                result.successful_branch_count,
+                sampled,
+                len(rows),
+                result.invalid_row_count,
+                result.conflict_count,
+                result.source_updated_at,
+                error_code,
+                now,
+                finished_at,
+                owner.run_id,
+                result.chain_id,
+            ),
+        )
+        _check_lease(connection, owner, result.chain_id, run_started_at)
+        connection.execute(
+            "DELETE FROM public.chain_leases WHERE chain_id=%s AND run_id=%s",
+            (result.chain_id, owner.run_id),
+        )
+    return rows, finished_at
+
+
+def _log_publication_failure(logger: Logger | None, error: BaseException, started: float) -> None:
+    if logger is not None:
+        logger.error(
+            "publication.failed",
+            "Catalog publication rolled back",
+            error=error,
+            duration_ms=round((monotonic() - started) * 1000),
         )
 
 
@@ -196,128 +375,22 @@ def publish_collection(
     lease_seconds: int = 300,
     contract: EmbeddingContract = CONTRACT,
 ) -> bool:
-    """Stage one chain in memory, then atomically replace or preserve its catalog.
-
-    Returns false for a valid but unpublishable result and marks that chain failed.
-    All exceptions roll back products, metadata, outcome and lease changes. The
-    run remains RUNNING until the separate run-finalization/recovery layer acts.
-    Embeddings are reconciled under the given contract, the active embedding
-    contract supplied by the caller.
-    """
     result = collection.aggregation
     started = monotonic()
     if logger:
         logger = logger.child(run_id=str(owner.run_id), chain_id=result.chain_id)
     try:
-        if type(lease_seconds) is not int or not 1 <= lease_seconds <= 300:
-            raise PublicationError("INVALID_PUBLICATION")
-        if (
-            not connection.autocommit
-            or connection.info.transaction_status != TransactionStatus.IDLE
-        ):
-            raise PublicationError("AUTOCOMMIT_CONNECTION_REQUIRED")
-        if result.chain_id not in owner.chains:
-            raise PublicationError("UNAUTHORIZED_CHAIN")
-        if failure_code is not None and (
-            result.can_publish
-            or not isinstance(failure_code, str)
-            or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", failure_code)
-        ):
-            raise PublicationError("INVALID_FAILURE_CODE")
-        rows, sampled = _prepare(collection)
-        with connection.transaction():
-            _timeouts(connection)
-            run_started_at, now = _lock_chain(connection, owner, result.chain_id)
-            now = _extend_lease(
-                connection, owner, result.chain_id, run_started_at, now, lease_seconds
-            )
-            if result.can_publish:
-                if feed is None:
-                    feed = next((entry for entry in FEEDS if entry.id == result.chain_id), None)
-                if feed is None or feed.chain_id != result.chain_id:
-                    raise PublicationError("INVALID_PUBLICATION_FEED")
-                lock_catalog(connection, result.chain_id)
-                identity = connection.execute(
-                    "SELECT country_code FROM public.chains WHERE id=%s FOR NO KEY UPDATE",
-                    (result.chain_id,),
-                ).fetchone()
-                if identity is None or identity[0] is None or identity[0] != feed.country_code:
-                    raise PublicationError("CATALOG_COUNTRY_MISMATCH")
-                connection.execute(
-                    "DELETE FROM public.products WHERE chain_id=%s", (result.chain_id,)
-                )
-                with connection.cursor() as cursor:
-                    cursor.executemany(
-                        _INSERT, ((feed.country_code, *row, now, owner.run_id) for row in rows)
-                    )
-                retire_removed(connection, result.chain_id)
-                reconcile_publication(
-                    connection,
-                    result.chain_id,
-                    {product.item_code: product.fields for product in result.products},
-                    contract=contract,
-                )
-            finished_at = connection.execute("SELECT clock_timestamp()").fetchone()[0]
-            if result.can_publish:
-                connection.execute(
-                    "UPDATE public.chains SET current_run_id=%s,catalog_updated_at=%s,"
-                    "source_updated_at=%s,product_count=%s WHERE id=%s",
-                    (
-                        owner.run_id,
-                        finished_at,
-                        result.source_updated_at,
-                        len(rows),
-                        result.chain_id,
-                    ),
-                )
-            error_code = (
-                None
-                if result.can_publish
-                else (
-                    failure_code
-                    or (
-                        "NO_SUCCESSFUL_BRANCHES"
-                        if not result.successful_branch_count
-                        else "NO_PUBLISHABLE_PRODUCTS"
-                    )
-                )
-            )
-            connection.execute(
-                "UPDATE public.refresh_run_chains SET status=%s,attempt_count=%s,"
-                "successful_branch_count=%s,sampled_branch_ids=%s,product_count=%s,invalid_row_count=%s,"
-                "conflict_count=%s,source_updated_at=%s,error_code=%s,error_message=NULL,"
-                "started_at=coalesce(started_at,%s),finished_at=%s WHERE run_id=%s AND chain_id=%s",
-                (
-                    "SUCCEEDED" if result.can_publish else "FAILED",
-                    len(collection.attempted_branches),
-                    result.successful_branch_count,
-                    sampled,
-                    len(rows),
-                    result.invalid_row_count,
-                    result.conflict_count,
-                    result.source_updated_at,
-                    error_code,
-                    now,
-                    finished_at,
-                    owner.run_id,
-                    result.chain_id,
-                ),
-            )
-            # Long insert batches or triggers may outlive the lease while holding
-            # its lock. Recheck using current DB time before releasing ownership.
-            _check_lease(connection, owner, result.chain_id, run_started_at)
-            connection.execute(
-                "DELETE FROM public.chain_leases WHERE chain_id=%s AND run_id=%s",
-                (result.chain_id, owner.run_id),
-            )
-    except Exception as error:
-        if logger:
-            logger.error(
-                "publication.failed",
-                "Catalog publication rolled back",
-                error=error,
-                duration_ms=round((monotonic() - started) * 1000),
-            )
+        rows, finished_at = _commit_publication(
+            connection,
+            owner,
+            collection,
+            feed=feed,
+            failure_code=failure_code,
+            lease_seconds=lease_seconds,
+            contract=contract,
+        )
+    except _PUBLISH_FAILURE_TYPES as error:
+        _log_publication_failure(logger, error, started)
         raise
     if logger:
         logger.info(

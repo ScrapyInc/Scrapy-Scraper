@@ -8,11 +8,11 @@ from ingestor.logging.transports import ConsoleTransport
 from ingestor.runs.ownership import LeaseGuard, OwnershipError, TransientOwnershipError
 
 
-def test_background_heartbeat_and_bounded_stop():
+def test_background_heartbeat_and_bounded_stop() -> None:
     called = Event()
-    calls = []
+    calls: list[bool] = []
 
-    def renew():
+    def renew() -> None:
         calls.append(True)
         if len(calls) >= 2:
             called.set()
@@ -25,10 +25,10 @@ def test_background_heartbeat_and_bounded_stop():
         guard.check()
 
 
-def test_initial_heartbeat_failure_prevents_work_and_redacts_exception():
+def test_initial_heartbeat_failure_prevents_work_and_redacts_exception() -> None:
     stream = io.StringIO()
 
-    def fail():
+    def fail() -> None:
         raise RuntimeError("synthetic-secret-password")
 
     guard = LeaseGuard(fail, logger=create_logger(transport=ConsoleTransport(stream)))
@@ -40,11 +40,11 @@ def test_initial_heartbeat_failure_prevents_work_and_redacts_exception():
     assert "lease.heartbeat_failed" in stream.getvalue()
 
 
-def test_background_failure_is_sticky_and_prevents_further_work():
+def test_background_failure_is_sticky_and_prevents_further_work() -> None:
     attempted = Event()
-    calls = []
+    calls: list[bool] = []
 
-    def renew():
+    def renew() -> None:
         calls.append(True)
         if len(calls) > 1:
             attempted.set()
@@ -57,12 +57,12 @@ def test_background_failure_is_sticky_and_prevents_further_work():
             guard.check()
 
 
-def test_transient_renewal_contention_is_retried_without_losing_ownership():
+def test_transient_renewal_contention_is_retried_without_losing_ownership() -> None:
     renewed = Event()
-    calls = []
+    calls: list[bool] = []
     stream = io.StringIO()
 
-    def renew():
+    def renew() -> None:
         calls.append(True)
         if 1 < len(calls) < 4:
             raise TransientOwnershipError("HEARTBEAT_CONTENDED")
@@ -83,13 +83,13 @@ def test_transient_renewal_contention_is_retried_without_losing_ownership():
     assert "lease.heartbeat_failed" not in stream.getvalue()
 
 
-def test_transient_contention_past_the_lease_marks_ownership_lost():
+def test_transient_contention_past_the_lease_marks_ownership_lost() -> None:
     now = [0.0]
 
-    def renew():
+    def renew() -> None:
         raise TransientOwnershipError("HEARTBEAT_CONTENDED")
 
-    def pause(seconds):
+    def pause(seconds: float) -> None:
         now[0] += seconds
 
     guard = LeaseGuard(
@@ -106,7 +106,7 @@ def test_transient_contention_past_the_lease_marks_ownership_lost():
         guard.check()
 
 
-def test_local_monotonic_deadline_stops_work_even_without_another_heartbeat():
+def test_local_monotonic_deadline_stops_work_even_without_another_heartbeat() -> None:
     now = [0.0]
     with LeaseGuard(lambda: None, timeout_seconds=1, monotonic=lambda: now[0]) as guard:
         now[0] = 1.0
@@ -114,14 +114,21 @@ def test_local_monotonic_deadline_stops_work_even_without_another_heartbeat():
             guard.check()
 
 
-def test_guard_cannot_be_restarted():
+def test_guard_cannot_be_restarted() -> None:
     guard = LeaseGuard(lambda: None)
     with guard:
         with pytest.raises(OwnershipError, match="GUARD_ALREADY_STARTED"):
             guard.start()
 
 
-@pytest.mark.parametrize("settings", [{"interval_seconds": 0}, {"timeout_seconds": -1}])
-def test_invalid_guard_timing_fails_early(settings):
+@pytest.mark.parametrize(
+    ("interval_seconds", "timeout_seconds"),
+    [(0.0, 2700.0), (30.0, -1.0)],
+)
+def test_invalid_guard_timing_fails_early(interval_seconds: float, timeout_seconds: float) -> None:
     with pytest.raises(OwnershipError, match="INVALID_OWNERSHIP_TIMING"):
-        LeaseGuard(lambda: None, **settings)
+        LeaseGuard(
+            lambda: None,
+            interval_seconds=interval_seconds,
+            timeout_seconds=timeout_seconds,
+        )

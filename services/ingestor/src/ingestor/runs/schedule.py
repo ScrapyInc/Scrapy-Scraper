@@ -1,5 +1,3 @@
-"""Israel-local schedule gate; database date claims remain authoritative."""
-
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -7,16 +5,41 @@ from datetime import UTC, date, datetime
 from threading import Event
 from zoneinfo import ZoneInfo
 
+import httpx
+import psycopg
+
 from ..config import Settings
 from ..logging.types import Logger
+from ..providers.stream import SourceError
 from ..repository.admission import available_refresh_chains
+from ..repository.connection import DatabaseConnectionError
+from ..repository.publication import PublicationError
 from ..repository.schedule import claim_daily_run
 from .admission import AdmissionError
+from .ownership import OwnershipError
+from .recovery import RecoveryError
 from .worker import ConnectionFactory, ProviderFactory, run_worker
 
 
 class ScheduleError(Exception):
-    """Static schedule diagnostic without caller-supplied values."""
+    pass
+
+
+_SCHEDULE_ERRORS = (
+    AdmissionError,
+    ScheduleError,
+    OwnershipError,
+    PublicationError,
+    RecoveryError,
+    DatabaseConnectionError,
+    SourceError,
+    psycopg.Error,
+    httpx.HTTPError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,8 +50,12 @@ class ScheduleDecision:
     delay_seconds: int
 
 
+def _opaque(value: object) -> object:
+    return value
+
+
 def schedule_decision(now: datetime) -> ScheduleDecision:
-    if not isinstance(now, datetime) or now.utcoffset() is None:
+    if not isinstance(_opaque(now), datetime) or now.utcoffset() is None:
         raise ScheduleError("INVALID_SCHEDULE_TIME")
     local = now.astimezone(ZoneInfo("Asia/Jerusalem"))
     target = local.replace(hour=1, minute=0, second=0, microsecond=0)
@@ -38,6 +65,10 @@ def schedule_decision(now: datetime) -> ScheduleDecision:
     else:
         reason = "READY" if delay == 0 else "DELAYED"
     return ScheduleDecision(local.date(), local.hour >= 1, reason, max(0, delay))
+
+
+def _log_schedule_failure(logger: Logger, code: str, error: BaseException) -> None:
+    logger.error("schedule.failed", "Scheduled admission failed", error_code=code, error=error)
 
 
 def run_scheduled(
@@ -51,7 +82,7 @@ def run_scheduled(
     cancelled: Event | None = None,
     after_publication: Callable[[], int] | None = None,
 ) -> int:
-    if not isinstance(execution_id, str) or not re.fullmatch(
+    if not isinstance(_opaque(execution_id), str) or not re.fullmatch(
         r"[0-9]{1,30}(?::[0-9]{1,10})?", execution_id
     ):
         logger.error("schedule.invalid", "Execution correlation is invalid")
@@ -113,14 +144,12 @@ def run_scheduled(
             cancelled=cancelled,
             after_publication=after_publication,
         )
-    except (Exception, KeyboardInterrupt) as error:
+    except KeyboardInterrupt as error:
+        _log_schedule_failure(logger, "SCHEDULE_FAILED", error)
+        return 130
+    except _SCHEDULE_ERRORS as error:
         code = (
             str(error) if isinstance(error, (AdmissionError, ScheduleError)) else "SCHEDULE_FAILED"
         )
-        logger.error("schedule.failed", "Scheduled admission failed", error_code=code, error=error)
-        return (
-            130
-            if isinstance(error, KeyboardInterrupt)
-            or (cancelled is not None and cancelled.is_set())
-            else 1
-        )
+        _log_schedule_failure(logger, code, error)
+        return 130 if (cancelled is not None and cancelled.is_set()) else 1

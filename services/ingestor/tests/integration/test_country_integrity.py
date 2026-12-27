@@ -3,11 +3,14 @@ import pytest
 
 from ingestor.repository.admission import admit_run
 from ingestor.repository.migrate import apply_migrations, load_migrations, rollback_migration
+from tests.helpers import must
 
 from .conftest import ROOT
 
 
-def test_country_enforcement_sweeps_old_rows_and_rejects_invalid_writes(migration_db):
+def test_country_enforcement_sweeps_old_rows_and_rejects_invalid_writes(
+    migration_db: psycopg.Connection,
+) -> None:
     db = migration_db
     migrations = load_migrations(ROOT)
     apply_migrations(db, migrations[:13])
@@ -49,7 +52,9 @@ def test_country_enforcement_sweeps_old_rows_and_rejects_invalid_writes(migratio
     ).fetchone() == (2,)
 
 
-def test_country_enforcement_reports_conflicts_without_rewriting_them(migration_db):
+def test_country_enforcement_reports_conflicts_without_rewriting_them(
+    migration_db: psycopg.Connection,
+) -> None:
     db = migration_db
     migrations = load_migrations(ROOT)
     apply_migrations(db, migrations[:13])
@@ -62,7 +67,7 @@ def test_country_enforcement_reports_conflicts_without_rewriting_them(migration_
     with pytest.raises(psycopg.errors.RaiseException, match="INVALID_CATALOG_COUNTRIES") as error:
         apply_migrations(db, migrations)
 
-    assert '"victory": 1' in error.value.diag.message_detail
+    assert '"victory": 1' in must(error.value.diag.message_detail)
     assert db.execute("SELECT country_code FROM public.products ORDER BY item_code").fetchall() == [
         ("ES",),
         (None,),

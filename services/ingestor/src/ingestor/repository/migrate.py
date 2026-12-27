@@ -1,23 +1,43 @@
-"""Explicit transactional migration administration with safe environment bootstrap."""
-
 import argparse
 import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal, NoReturn
 
 import psycopg
 
 from ..environment import EnvironmentFileError, load_environment
 from ..logging import create_logger
-from .connection import DatabaseConnectionError, connection_failure_diagnostic, connection_options
+from ..logging.types import Logger
+from .connection import (
+    ConnectionOptions,
+    DatabaseConnectionError,
+    connect_with_options,
+    connection_failure_diagnostic,
+    connection_options,
+    require_str,
+)
 
 _MIGRATION_NAME = re.compile(r"^(\d{3,})_[a-z0-9_]+\.sql$")
 
+type _LedgerName = Literal["public.schema_migrations", "supermarket.schema_migrations"]
+
 
 class MigrationError(Exception):
-    """Public diagnostic code without database credentials or SQL error text."""
+    pass
+
+
+_CLI_ERRORS = (
+    MigrationError,
+    EnvironmentFileError,
+    DatabaseConnectionError,
+    psycopg.Error,
+    OSError,
+    RuntimeError,
+    ValueError,
+)
 
 
 @dataclass(frozen=True)
@@ -47,7 +67,7 @@ def load_migrations(project_root: Path) -> tuple[Migration, ...]:
     if not paths:
         raise MigrationError("MISSING_MIGRATIONS")
     versions: set[int] = set()
-    migrations = []
+    migrations: list[Migration] = []
     for path in paths:
         match = _MIGRATION_NAME.fullmatch(path.name)
         if match is None:
@@ -80,27 +100,80 @@ def _lock(connection: psycopg.Connection) -> None:
     connection.execute("SELECT pg_advisory_xact_lock(1397900112, 1)")
 
 
-def _ledger(connection: psycopg.Connection) -> str | None:
-    public, legacy = connection.execute(
+def _ledger(connection: psycopg.Connection) -> _LedgerName | None:
+    row = connection.execute(
         "SELECT to_regclass('public.schema_migrations'), "
         "to_regclass('supermarket.schema_migrations')"
     ).fetchone()
+    if row is None:
+        return None
+    public, legacy = row[0], row[1]
     if public and legacy:
         raise MigrationError("MIGRATION_HISTORY_DIVERGED")
-    return (
-        "public.schema_migrations"
-        if public
-        else ("supermarket.schema_migrations" if legacy else None)
+    if public:
+        return "public.schema_migrations"
+    if legacy:
+        return "supermarket.schema_migrations"
+    return None
+
+
+def _select_ledger_rows(
+    connection: psycopg.Connection, ledger: _LedgerName
+) -> list[tuple[str, str, str, str]]:
+    if ledger == "public.schema_migrations":
+        raw_rows = connection.execute(
+            "SELECT version,name,checksum,rollback_checksum FROM public.schema_migrations"
+        ).fetchall()
+    else:
+        raw_rows = connection.execute(
+            "SELECT version,name,checksum,rollback_checksum FROM supermarket.schema_migrations"
+        ).fetchall()
+    return [
+        (
+            require_str(row[0]),
+            require_str(row[1]),
+            require_str(row[2]),
+            require_str(row[3]),
+        )
+        for row in raw_rows
+    ]
+
+
+def _insert_ledger_row(
+    connection: psycopg.Connection, ledger: _LedgerName, migration: Migration
+) -> None:
+    params = (
+        migration.version,
+        migration.name,
+        migration.checksum,
+        migration.rollback_checksum,
     )
+    if ledger == "public.schema_migrations":
+        connection.execute(
+            "INSERT INTO public.schema_migrations("
+            "version,name,checksum,rollback_checksum) VALUES (%s,%s,%s,%s)",
+            params,
+        )
+    else:
+        connection.execute(
+            "INSERT INTO supermarket.schema_migrations("
+            "version,name,checksum,rollback_checksum) VALUES (%s,%s,%s,%s)",
+            params,
+        )
+
+
+def _delete_ledger_row(connection: psycopg.Connection, ledger: _LedgerName, version: str) -> None:
+    if ledger == "public.schema_migrations":
+        connection.execute("DELETE FROM public.schema_migrations WHERE version=%s", (version,))
+    else:
+        connection.execute("DELETE FROM supermarket.schema_migrations WHERE version=%s", (version,))
 
 
 def _history(connection: psycopg.Connection, migrations: tuple[Migration, ...]) -> tuple[str, ...]:
     ledger = _ledger(connection)
     if ledger is None:
         return ()
-    rows = connection.execute(
-        f"SELECT version,name,checksum,rollback_checksum FROM {ledger}"
-    ).fetchall()
+    rows = _select_ledger_rows(connection, ledger)
     expected = {migration.version: migration for migration in migrations}
     if any(row[0] not in expected for row in rows):
         raise MigrationError("MIGRATION_HISTORY_DIVERGED")
@@ -149,17 +222,11 @@ def apply_migrations(
         applied = _history(connection, migrations)
         pending = migrations[len(applied) :]
         for migration in pending:
-            connection.execute(migration.forward, prepare=False)
-            connection.execute(
-                f"""INSERT INTO {_ledger(connection)}(
-                version,name,checksum,rollback_checksum) VALUES (%s,%s,%s,%s)""",
-                (
-                    migration.version,
-                    migration.name,
-                    migration.checksum,
-                    migration.rollback_checksum,
-                ),
-            )
+            connection.execute(migration.forward.encode("utf-8"), prepare=False)
+            ledger = _ledger(connection)
+            if ledger is None:
+                raise MigrationError("MIGRATION_HISTORY_DIVERGED")
+            _insert_ledger_row(connection, ledger, migration)
         return tuple(migration.version for migration in pending)
 
 
@@ -176,11 +243,14 @@ def rollback_migration(
         if not applied or version != applied[-1]:
             raise MigrationError("ROLLBACK_MUST_TARGET_LATEST")
         migration = next(migration for migration in migrations if migration.version == version)
-        connection.execute(migration.rollback, prepare=False)
-        connection.execute(f"DELETE FROM {_ledger(connection)} WHERE version=%s", (version,))
+        connection.execute(migration.rollback.encode("utf-8"), prepare=False)
+        ledger = _ledger(connection)
+        if ledger is None:
+            raise MigrationError("MIGRATION_HISTORY_DIVERGED")
+        _delete_ledger_row(connection, ledger, version)
 
 
-def _connection_options(url: str, env: Mapping[str, str], root: Path) -> dict[str, object]:
+def _connection_options(url: str, env: Mapping[str, str], root: Path) -> ConnectionOptions:
     try:
         return connection_options(url, env, root)
     except DatabaseConnectionError as error:
@@ -188,8 +258,43 @@ def _connection_options(url: str, env: Mapping[str, str], root: Path) -> dict[st
 
 
 class _Parser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
+    def error(self, message: str) -> NoReturn:
         super().error("Invalid migration command; use --help")
+
+
+def _execute_cli_operation(
+    operation: str, version: str | None, env: Mapping[str, str]
+) -> tuple[str, ...]:
+    url = env.get("MIGRATION_DATABASE_URL") or env.get("DATABASE_URL")
+    if not url:
+        raise MigrationError("DATABASE_URL_REQUIRED")
+    if operation == "rollback":
+        if not version or not re.fullmatch(r"\d{3,}", version):
+            raise MigrationError("ROLLBACK_VERSION_REQUIRED")
+    elif version:
+        raise MigrationError("VERSION_ONLY_VALID_FOR_ROLLBACK")
+    root = Path.cwd().resolve()
+    options = _connection_options(url, env, root)
+    migrations = load_migrations(root)
+    with connect_with_options(url, options) as connection:
+        if operation == "apply":
+            return apply_migrations(connection, migrations)
+        if operation == "rollback":
+            if version is None:
+                raise MigrationError("ROLLBACK_VERSION_REQUIRED")
+            rollback_migration(connection, migrations, version=version)
+            return (version,)
+        return migration_status(connection, migrations)
+
+
+def _log_migration_failure(logger: Logger, error: Exception) -> None:
+    code, message = connection_failure_diagnostic(error)
+    code = str(error) if isinstance(error, (MigrationError, EnvironmentFileError)) else code
+    if code == "DATABASE_CA_FILE_INVALID":
+        message = "Set DATABASE_SSLROOTCERT to an existing CA certificate file inside the project."
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code):
+        code = "MIGRATION_FAILED"
+    logger.error("migration.failed", message, error_code=code, error=error)
 
 
 def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = None) -> int:
@@ -199,50 +304,27 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
     parser.add_argument("operation", choices=("status", "apply", "rollback"))
     parser.add_argument("--version", help="Required latest version for destructive rollback")
     args = parser.parse_args(argv)
+    operation = require_str(args.operation)
+    version = args.version if isinstance(args.version, str) else None
     logger = create_logger()
     try:
-        env = load_environment(env)
+        loaded_env = load_environment(env)
         logger = create_logger(
-            environment=env.get("LOG_ENV", "administration"),
-            version=env.get("APP_VERSION") or env.get("GITHUB_SHA") or "unknown",
+            environment=loaded_env.get("LOG_ENV", "administration"),
+            version=loaded_env.get("APP_VERSION") or loaded_env.get("GITHUB_SHA") or "unknown",
         )
-        url = env.get("MIGRATION_DATABASE_URL") or env.get("DATABASE_URL")
-        if not url:
-            raise MigrationError("DATABASE_URL_REQUIRED")
-        if args.operation == "rollback":
-            if not args.version or not re.fullmatch(r"\d{3,}", args.version):
-                raise MigrationError("ROLLBACK_VERSION_REQUIRED")
-        elif args.version:
-            raise MigrationError("VERSION_ONLY_VALID_FOR_ROLLBACK")
-        root = Path.cwd().resolve()
-        options = _connection_options(url, env, root)
-        migrations = load_migrations(root)
-        with psycopg.connect(url, **options) as connection:
-            if args.operation == "apply":
-                versions = apply_migrations(connection, migrations)
-            elif args.operation == "rollback":
-                rollback_migration(connection, migrations, version=args.version)
-                versions = (args.version,)
-            else:
-                versions = migration_status(connection, migrations)
+        versions = _execute_cli_operation(operation, version, loaded_env)
+    except _CLI_ERRORS as error:
+        _log_migration_failure(logger, error)
+        return 2
+    else:
         logger.info(
             "migration.completed",
             "Database administration completed",
-            operation=args.operation,
+            operation=operation,
             versions=versions,
         )
         return 0
-    except Exception as error:
-        code, message = connection_failure_diagnostic(error)
-        code = str(error) if isinstance(error, (MigrationError, EnvironmentFileError)) else code
-        if code == "DATABASE_CA_FILE_INVALID":
-            message = (
-                "Set DATABASE_SSLROOTCERT to an existing CA certificate file inside the project."
-            )
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code):
-            code = "MIGRATION_FAILED"
-        logger.error("migration.failed", message, error_code=code, error=error)
-        return 2
     finally:
         logger.flush()
 

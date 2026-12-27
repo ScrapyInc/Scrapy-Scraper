@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 import pytest
 
 from ingestor.providers.types import BranchIdentity
-from ingestor.xml_items import aggregate_xml_catalogs, parse_xml_catalog
+from ingestor.xml_items import XmlCatalog, aggregate_xml_catalogs, parse_xml_catalog
 
 ITEM = """<Item>
 <PriceUpdateTime>2024-03-14T12:55:50.000</PriceUpdateTime>
@@ -21,7 +21,7 @@ ITEM = """<Item>
 </Item>"""
 
 
-def catalog(item=ITEM, store="001", published=None):
+def catalog(item: str = ITEM, store: str = "001", published: datetime | None = None) -> XmlCatalog:
     xml = (
         f"<Root><ChainId>7290000000000</ChainId><SubChainId>001</SubChainId>"
         f"<StoreId>{store}</StoreId><Items>{item}</Items></Root>"
@@ -34,7 +34,7 @@ def catalog(item=ITEM, store="001", published=None):
     )
 
 
-def test_supplied_keshet_item_is_preserved_without_normalization():
+def test_supplied_keshet_item_is_preserved_without_normalization() -> None:
     result = aggregate_xml_catalogs([catalog()], chain_id="keshet-teamim")
     row = result.products[0]
     assert row.item_code == "7290119371129"
@@ -49,7 +49,7 @@ def test_supplied_keshet_item_is_preserved_without_normalization():
     assert row.fields["item_price"] == "12.90"
 
 
-def test_price_is_averaged_but_all_other_fields_come_from_one_branch():
+def test_price_is_averaged_but_all_other_fields_come_from_one_branch() -> None:
     first = catalog(store="002")
     second = catalog(ITEM.replace("12.90", "14.90").replace("60.00", "90.00"), store="001")
     result = aggregate_xml_catalogs([first, second], chain_id="keshet-teamim")
@@ -60,7 +60,7 @@ def test_price_is_averaged_but_all_other_fields_come_from_one_branch():
     assert row.sample_count == 2
 
 
-def test_unknown_fields_whitespace_empty_values_and_bad_prices_are_not_dropped():
+def test_unknown_fields_whitespace_empty_values_and_bad_prices_are_not_dropped() -> None:
     item = ITEM.replace("12.90", "not-a-number").replace(
         "<ItemStatus/>", "<ItemStatus/><NewRetailerField>  untouched  </NewRetailerField>"
     )
@@ -70,7 +70,7 @@ def test_unknown_fields_whitespace_empty_values_and_bad_prices_are_not_dropped()
     assert row.fields["item_status"] == ""
 
 
-def test_missing_optional_values_do_not_remove_the_item():
+def test_missing_optional_values_do_not_remove_the_item() -> None:
     row = aggregate_xml_catalogs(
         [catalog("<Item><ItemCode>0001</ItemCode></Item>")], chain_id="keshet-teamim"
     ).products[0]
@@ -78,14 +78,14 @@ def test_missing_optional_values_do_not_remove_the_item():
 
 
 @pytest.mark.parametrize("suffix", ["<broken>", "</extra>"])
-def test_malformed_tail_cannot_publish_partial_items(suffix):
+def test_malformed_tail_cannot_publish_partial_items(suffix: str) -> None:
     from ingestor.providers.stream import SourceError
 
     with pytest.raises(SourceError, match="INVALID_CATALOG"):
         catalog(ITEM + suffix)
 
 
-def test_newest_branch_metadata_is_preserved_as_one_coherent_item():
+def test_newest_branch_metadata_is_preserved_as_one_coherent_item() -> None:
     old = catalog(store="001")
     new = catalog(
         ITEM.replace("60.00", "999.00"), store="002", published=datetime(2026, 11, 1, tzinfo=UTC)
@@ -95,7 +95,7 @@ def test_newest_branch_metadata_is_preserved_as_one_coherent_item():
     assert row.fields["quantity"] == "999.00"
 
 
-def test_alternate_xml_names_use_only_the_canonical_columns():
+def test_alternate_xml_names_use_only_the_canonical_columns() -> None:
     item = (
         ITEM.replace("ManufactureName", "ManufacturerName")
         .replace("bIsWeighted", "blsWeighted")
@@ -108,7 +108,7 @@ def test_alternate_xml_names_use_only_the_canonical_columns():
     assert {"manufacturer_name", "bls_weighted", "price_update_date"}.isdisjoint(row.fields)
 
 
-def test_explicit_canonical_value_wins_over_an_alternate_field():
+def test_explicit_canonical_value_wins_over_an_alternate_field() -> None:
     item = ITEM.replace("<ItemStatus/>", "<ItemStatus/><ManufacturerName>Other</ManufacturerName>")
     row = aggregate_xml_catalogs([catalog(item)], chain_id="keshet-teamim").products[0]
     assert row.fields["manufacture_name"] == "MIESZKO S.A - MS. JO"

@@ -1,12 +1,10 @@
-"""Terminal run policy and bounded operational status records."""
-
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
 
 class RecoveryError(Exception):
-    """Static recovery diagnostic without credentials or source data."""
+    pass
 
 
 def final_status(chain_statuses: tuple[str, ...]) -> str:

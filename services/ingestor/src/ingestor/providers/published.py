@@ -1,19 +1,18 @@
-"""Bounded portal inventories with publisher roster classification and identity."""
-
+from collections.abc import Iterator
+from datetime import datetime
 from html.parser import HTMLParser
+from typing import Self, TypeGuard
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..chains import DEFERRED_CHAIN_IDS
 from ..config import Settings
 from ..logging.types import Logger
 from .http import BoundedClient
-from .roster import parse_filename, parse_roster
+from .roster import Filename, parse_filename, parse_roster
 from .stream import SourceError, decompress
-from .types import FileKind, PublishedFile, identifier_key
+from .types import Branch, FileKind, PublishedFile, identifier_key
 
-# Audited public publisher identifiers and public, passwordless Cerberus logins.
-# No private credential or environment-file lookup is used by these portals.
-_SOURCES = {
+_SOURCES: dict[str, tuple[str, str, str | None]] = {
     "shufersal": ("7290027600007", "shufersal", None),
     "rami-levy": ("7290058140886", "cerberus", "RamiLevi"),
     "yochananof": ("7290803800003", "cerberus", "yohananof"),
@@ -24,7 +23,7 @@ _SOURCES = {
     "mahsanei-hashuk": ("7290661400001", "laib", None),
     "hatzi-hinam": ("7290700100008", "hatzi", None),
 }
-_HOSTS = {
+_HOSTS: dict[str, str] = {
     "cerberus": "url.publishedprices.co.il",
     "laib": "laibcatalog.co.il",
     "hatzi": "shop.hazi-hinam.co.il",
@@ -32,24 +31,74 @@ _HOSTS = {
 }
 _SHUFERSAL_PRICE_FULL = 2
 _SHUFERSAL_STORES = 5
-# The full PriceFull inventory is paginated at 20 files per page (22 pages at
-# the time of implementation), each with one Azure blob download per sample.
 _SHUFERSAL_MAX_REQUESTS = 64
 
 
-class _Page(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.csrf, self.links, self.pages = None, [], set()
+def _is_object_dict(value: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(value, dict)
 
-    def handle_starttag(self, tag, attrs):
+
+def _is_object_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _parse_nonneg_int(value: object) -> int:
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    raise SourceError("INCOMPLETE_LISTING")
+
+
+def _parse_cerberus_payload(raw: object) -> tuple[list[object], int]:
+    if not _is_object_dict(raw):
+        raise SourceError("INCOMPLETE_LISTING")
+    if "aaData" not in raw or "iTotalDisplayRecords" not in raw or "iTotalRecords" not in raw:
+        raise SourceError("INCOMPLETE_LISTING")
+    rows = raw["aaData"]
+    total = _parse_nonneg_int(raw["iTotalDisplayRecords"])
+    all_total = _parse_nonneg_int(raw["iTotalRecords"])
+    if not _is_object_list(rows) or not 0 <= total <= all_total:
+        raise SourceError("INCOMPLETE_LISTING")
+    return rows, total
+
+
+def _extract_azure_links(links: list[str]) -> dict[str, str]:
+    this_page: dict[str, str] = {}
+    for url in links:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or not parsed.hostname.endswith(".blob.core.windows.net")
+        ):
+            continue
+        name = parsed.path.rsplit("/", 1)[-1]
+        if parse_filename(name) is None:
+            continue
+        if name in this_page and this_page[name] != url:
+            raise SourceError("INCOMPLETE_LISTING")
+        this_page[name] = url
+    return this_page
+
+
+class _Page(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.csrf: str | None = None
+        self.links: list[str] = []
+        self.pages: set[int] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         fields = dict(attrs)
-        if tag == "meta" and fields.get("name", "").lower() == "csrftoken":
+        name_attr = fields.get("name")
+        if tag == "meta" and name_attr is not None and name_attr.lower() == "csrftoken":
             self.csrf = fields.get("content")
         if tag == "a":
-            href = fields.get("href", "")
+            href = fields.get("href") or ""
             self.links.append(href)
-            if "pagination-link" in fields.get("class", "").split():
+            css_class = fields.get("class") or ""
+            if "pagination-link" in css_class.split():
                 page = parse_qs(urlsplit(href).query).get("p", [])
                 if len(page) != 1 or not page[0].isascii() or not page[0].isdecimal():
                     raise SourceError("INCOMPLETE_LISTING")
@@ -57,14 +106,15 @@ class _Page(HTMLParser):
 
 
 class _ShufersalPage(HTMLParser):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.links, self.pages = [], set()
+        self.links: list[str] = []
+        self.pages: set[int] = set()
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag != "a":
             return
-        href = dict(attrs).get("href", "")
+        href = dict(attrs).get("href") or ""
         self.links.append(href)
         parsed = urlsplit(href)
         if parsed.path.rstrip("/") != "/FileObject/UpdateCategory":
@@ -85,8 +135,8 @@ class PublishedProvider:
         deadline: float,
         logger: Logger | None = None,
         *,
-        client=None,
-    ):
+        client: BoundedClient | None = None,
+    ) -> None:
         if chain in DEFERRED_CHAIN_IDS:
             raise SourceError("SOURCE_DEFERRED")
         if chain not in _SOURCES or chain not in settings.enabled_chains:
@@ -111,19 +161,21 @@ class PublishedProvider:
             )
         )
         self._client.deadline = min(self._client.deadline, deadline)
-        self._csrf, self._branches, self._files = None, None, ()
-        self.roster_filename = None
+        self._csrf: str | None = None
+        self._branches: tuple[Branch, ...] | None = None
+        self._files: tuple[PublishedFile, ...] = ()
+        self.roster_filename: str | None = None
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, *_args: object) -> None:
         self.close()
 
-    def close(self):
+    def close(self) -> None:
         self._client.close()
 
-    def _login(self):
+    def _login(self) -> None:
         page = _Page()
         page.feed(self._client.get(self._base + "/login").text)
         if not page.csrf or len(page.csrf) > 1024:
@@ -144,10 +196,12 @@ class PublishedProvider:
             raise SourceError("AUTH_FAILED")
         self._csrf = page.csrf
 
-    def _cerberus(self, search):
+    def _cerberus(self, search: str) -> list[tuple[str, str]]:
         if self._csrf is None:
             self._login()
-        found, seen, expected = [], set(), None
+        found: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        expected: int | None = None
         while True:
             response = self._client.post(
                 self._base + "/file/json/dir",
@@ -160,20 +214,10 @@ class PublishedProvider:
                 },
             )
             try:
-                payload = response.json()
-                rows = payload["aaData"]
-                for count in (payload["iTotalDisplayRecords"], payload["iTotalRecords"]):
-                    if not (
-                        type(count) is int
-                        or (isinstance(count, str) and count.isascii() and count.isdecimal())
-                    ):
-                        raise ValueError
-                total = int(payload["iTotalDisplayRecords"])
-                all_total = int(payload["iTotalRecords"])
-                if not isinstance(rows, list) or not 0 <= total <= all_total:
-                    raise ValueError
-            except (ValueError, KeyError, TypeError):
+                raw_payload: object = response.json()
+            except ValueError:
                 raise SourceError("INCOMPLETE_LISTING") from None
+            rows, total = _parse_cerberus_payload(raw_payload)
             if expected is None:
                 expected = total
             if (
@@ -183,7 +227,9 @@ class PublishedProvider:
             ):
                 raise SourceError("INCOMPLETE_LISTING")
             for row in rows:
-                name = row.get("fname") if isinstance(row, dict) else None
+                if not _is_object_dict(row):
+                    raise SourceError("INCOMPLETE_LISTING")
+                name = row.get("fname")
                 if (
                     not isinstance(name, str)
                     or not name
@@ -196,18 +242,19 @@ class PublishedProvider:
             if len(found) == total:
                 return found
 
-    def _laib(self):
+    def _laib(self) -> list[tuple[str, str]]:
         try:
-            rows = self._client.get(
+            raw_rows: object = self._client.get(
                 self._base + "/webapi/api/getfiles", params={"edi": self.source_chain_id}
             ).json()
         except ValueError:
             raise SourceError("INCOMPLETE_LISTING") from None
-        if not isinstance(rows, list):
+        if not _is_object_list(raw_rows):
             raise SourceError("INCOMPLETE_LISTING")
-        found, seen = [], set()
-        for row in rows:
-            name = row.get("fileName") if isinstance(row, dict) else None
+        found: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for row in raw_rows:
+            name = row.get("fileName") if _is_object_dict(row) else None
             if not isinstance(name, str) or not name or name in seen:
                 raise SourceError("INCOMPLETE_LISTING")
             seen.add(name)
@@ -216,8 +263,11 @@ class PublishedProvider:
             )
         return found
 
-    def _shufersal(self, category):
-        found, seen, page, last = [], set(), 1, 1
+    def _shufersal(self, category: int) -> list[tuple[str, str]]:
+        found: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        page = 1
+        last = 1
         while page <= last:
             document = _ShufersalPage()
             document.feed(
@@ -235,21 +285,7 @@ class PublishedProvider:
                     raise SourceError("INCOMPLETE_LISTING")
             elif page < last:
                 raise SourceError("INCOMPLETE_LISTING")
-            this_page = {}
-            for url in document.links:
-                parsed = urlsplit(url)
-                if (
-                    parsed.scheme != "https"
-                    or not parsed.hostname
-                    or not parsed.hostname.endswith(".blob.core.windows.net")
-                ):
-                    continue
-                name = parsed.path.rsplit("/", 1)[-1]
-                if parse_filename(name) is None:
-                    continue
-                if name in this_page and this_page[name] != url:
-                    raise SourceError("INCOMPLETE_LISTING")
-                this_page[name] = url
+            this_page = _extract_azure_links(document.links)
             if not this_page:
                 raise SourceError("INCOMPLETE_LISTING")
             for name, url in this_page.items():
@@ -260,8 +296,11 @@ class PublishedProvider:
             page += 1
         return found
 
-    def _hatzi(self, kind):
-        found, seen, page, last = [], set(), 1, 1
+    def _hatzi(self, kind: str) -> list[tuple[str, str]]:
+        found: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        page = 1
+        last = 1
         while page <= last:
             document = _Page()
             document.feed(
@@ -270,21 +309,7 @@ class PublishedProvider:
             if page not in document.pages or any(value < 1 for value in document.pages):
                 raise SourceError("INCOMPLETE_LISTING")
             last = max(last, max(document.pages))
-            this_page = {}
-            for url in document.links:
-                parsed = urlsplit(url)
-                if (
-                    parsed.scheme != "https"
-                    or not parsed.hostname
-                    or not parsed.hostname.endswith(".blob.core.windows.net")
-                ):
-                    continue
-                name = parsed.path.rsplit("/", 1)[-1]
-                if parse_filename(name) is None:
-                    continue
-                if name in this_page and this_page[name] != url:
-                    raise SourceError("INCOMPLETE_LISTING")
-                this_page[name] = url
+            this_page = _extract_azure_links(document.links)
             if not this_page:
                 raise SourceError("INCOMPLETE_LISTING")
             for name, url in this_page.items():
@@ -295,18 +320,17 @@ class PublishedProvider:
             page += 1
         return found
 
-    def _inventory(self):
-        if self._branches is not None:
-            return
+    def _list_portal_files(self) -> list[tuple[str, str]]:
         if self._family == "cerberus":
-            listed = self._cerberus("Stores") + self._cerberus("PriceFull")
-        elif self._family == "laib":
-            listed = self._laib()
-        elif self._family == "shufersal":
-            listed = self._shufersal(_SHUFERSAL_PRICE_FULL) + self._shufersal(_SHUFERSAL_STORES)
-        else:
-            listed = self._hatzi("3") + self._hatzi("1")
-        refs = []
+            return self._cerberus("Stores") + self._cerberus("PriceFull")
+        if self._family == "laib":
+            return self._laib()
+        if self._family == "shufersal":
+            return self._shufersal(_SHUFERSAL_PRICE_FULL) + self._shufersal(_SHUFERSAL_STORES)
+        return self._hatzi("3") + self._hatzi("1")
+
+    def _parse_listed_refs(self, listed: list[tuple[str, str]]) -> list[tuple[Filename, str, str]]:
+        refs: list[tuple[Filename, str, str]] = []
         for name, url in listed:
             ref = parse_filename(name)
             if ref is None:
@@ -321,32 +345,21 @@ class PublishedProvider:
                 continue
             if ref.source_chain_id == self.source_chain_id:
                 refs.append((ref, name, url))
-        stores = [ref for ref in refs if ref[0].kind == FileKind.STORES]
-        if not stores:
-            raise SourceError("NO_STORES")
-        if any(ref[0].published_at is None for ref in stores):
-            raise SourceError("MISSING_SOURCE_TIME")
-        latest = max(stores, key=lambda ref: (ref[0].published_at, ref[1]))
-        xml = decompress(self._client.get(latest[2]).content, limit=self._limit)
-        # Verified roster->catalog subchain differences, not generic fallbacks.
-        aliases = {"1": "000"} if self.chain in ("yochananof", "tiv-taam") else {}
-        branches = parse_roster(
-            xml,
-            chain_id=self.chain,
-            source_chain_id=self.source_chain_id,
-            subchain_aliases=aliases,
-            max_bytes=self._limit,
-        )
+        return refs
+
+    def _match_price_files(
+        self, branches: tuple[Branch, ...], refs: list[tuple[Filename, str, str]]
+    ) -> list[PublishedFile]:
         by_key = {
             (identifier_key(b.identity.subchain_id), identifier_key(b.identity.store_id)): b
             for b in branches
         }
-        by_store = {}
+        by_store: dict[str, list[Branch]] = {}
         for branch in branches:
             by_store.setdefault(identifier_key(branch.identity.store_id), []).append(branch)
-        files = []
+        files: list[PublishedFile] = []
         for ref, name, url in refs:
-            if ref.kind != FileKind.PRICE_FULL:
+            if ref.kind != FileKind.PRICE_FULL or ref.store_id is None:
                 continue
             store = identifier_key(ref.store_id)
             if ref.subchain_id is None:
@@ -358,19 +371,49 @@ class PublishedProvider:
                 files.append(
                     PublishedFile(branch.identity, FileKind.PRICE_FULL, name, url, ref.published_at)
                 )
+        return files
+
+    def _inventory(self) -> None:
+        if self._branches is not None:
+            return
+        refs = self._parse_listed_refs(self._list_portal_files())
+        stores: list[tuple[datetime, str, str]] = []
+        for ref, name, url in refs:
+            if ref.kind != FileKind.STORES:
+                continue
+            if ref.published_at is None:
+                raise SourceError("MISSING_SOURCE_TIME")
+            stores.append((ref.published_at, name, url))
+        if not stores:
+            raise SourceError("NO_STORES")
+        latest = max(stores, key=lambda item: (item[0], item[1]))
+        xml = decompress(self._client.get(latest[2]).content, limit=self._limit)
+        aliases = {"1": "000"} if self.chain in ("yochananof", "tiv-taam") else {}
+        branches = parse_roster(
+            xml,
+            chain_id=self.chain,
+            source_chain_id=self.source_chain_id,
+            subchain_aliases=aliases,
+            max_bytes=self._limit,
+        )
+        files = self._match_price_files(branches, refs)
         if not files:
             raise SourceError("NO_PRICE_FULL")
-        self._branches, self._files, self.roster_filename = branches, tuple(files), latest[1]
+        self._branches = branches
+        self._files = tuple(files)
+        self.roster_filename = latest[1]
 
-    def list_branches(self):
+    def list_branches(self) -> tuple[Branch, ...]:
         self._inventory()
+        if self._branches is None:
+            raise SourceError("NO_STORES")
         return self._branches
 
-    def iter_files(self):
+    def iter_files(self) -> Iterator[PublishedFile]:
         self._inventory()
         return iter(self._files)
 
-    def download(self, ref: PublishedFile) -> bytes:
-        if ref not in self._files:
+    def download(self, file: PublishedFile) -> bytes:
+        if file not in self._files:
             raise SourceError("UNLISTED_FILE")
-        return self._client.get(ref.source_url).content
+        return self._client.get(file.source_url).content
