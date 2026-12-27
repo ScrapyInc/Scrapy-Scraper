@@ -1,5 +1,3 @@
-"""Load only the scraper-root .env, without displaying or mutating secrets."""
-
 import io
 import os
 from collections.abc import Mapping
@@ -11,11 +9,10 @@ _MAX_BYTES = 1_048_576
 
 
 class EnvironmentFileError(ValueError):
-    """Static diagnostic code; never contains file contents or parser details."""
+    pass
 
 
 def _project_root() -> Path:
-    # Checkout root when running from source, otherwise the launch directory.
     checkout = Path(__file__).resolve().parents[4]
     if (checkout / "services" / "ingestor" / "pyproject.toml").is_file():
         return checkout
@@ -27,7 +24,6 @@ def load_environment(
     *,
     root: Path | None = None,
 ) -> dict[str, str]:
-    """Explicit mappings bypass files; process variables override local defaults."""
     if env is not None:
         return dict(env)
     project = _project_root() if root is None else root.resolve()
@@ -47,9 +43,7 @@ def load_environment(
         contents = payload.decode("utf-8-sig")
     except UnicodeError:
         raise EnvironmentFileError("ENV_FILE_INVALID") from None
-    values = {}
-    # Pinned low-level parser exposes errors without logging source lines.
-    # It also avoids os.environ mutation and credential-altering interpolation.
+    values: dict[str, str] = {}
     for binding in parse_stream(io.StringIO(contents)):
         if binding.error:
             raise EnvironmentFileError("ENV_FILE_INVALID")

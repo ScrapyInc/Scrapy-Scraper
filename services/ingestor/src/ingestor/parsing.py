@@ -1,5 +1,3 @@
-"""Convert an entire secure PriceFull document into validated transient rows."""
-
 from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -74,7 +72,6 @@ def parse_catalog(
     products: dict[str, ProductObservation] = {}
     conflicts: set[str] = set()
     invalid = duplicates = 0
-    # No products are returned until the iterator has validated the document tail.
     for fields in iter_price_items(xml, headers, max_bytes=max_bytes):
         row = _observation(fields)
         if row is None:

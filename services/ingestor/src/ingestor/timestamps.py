@@ -1,5 +1,3 @@
-"""Convert verified publisher timestamps; never infer freshness from download time."""
-
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 

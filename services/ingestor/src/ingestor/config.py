@@ -1,5 +1,3 @@
-"""Validate explicitly supplied process settings without opening configuration files."""
-
 import os
 import re
 from collections.abc import Mapping
@@ -12,7 +10,7 @@ from .normalization import tokenize
 
 
 class ConfigurationError(ValueError):
-    """A setting is missing or invalid; messages contain names, never values."""
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +54,7 @@ class Settings:
                 return feed
         raise ConfigurationError("The requested chain requires one default publication feed")
 
-    def market_manifest(self) -> dict:
+    def market_manifest(self) -> dict[str, object]:
         return {
             "schemaVersion": 1,
             "chains": [{"id": c.id, "countryCode": c.country_code} for c in self.chains],
@@ -76,9 +74,7 @@ def _validate_market_identities(chains: tuple[Chain, ...], feeds: tuple[Feed, ..
     for identity in (*chains, *feeds):
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", identity.id):
             raise ConfigurationError("Market identities require canonical chain and feed IDs")
-        if not isinstance(identity.country_code, str) or not re.fullmatch(
-            r"[A-Z]{2}", identity.country_code
-        ):
+        if not re.fullmatch(r"[A-Z]{2}", identity.country_code):
             raise ConfigurationError("Market identities require a canonical country code")
     for feed in feeds:
         if feed.chain_id not in country_by_chain:
@@ -90,28 +86,28 @@ def _validate_market_identities(chains: tuple[Chain, ...], feeds: tuple[Feed, ..
 def _positive(
     env: Mapping[str, str], name: str, default: int, *, maximum: int | None = None
 ) -> int:
+    limit = f" no greater than {maximum}" if maximum is not None else ""
+    message = f"{name} must be a positive integer{limit}"
     try:
         value = int(env.get(name, str(default)))
-        if value <= 0 or (maximum is not None and value > maximum):
-            raise ValueError
-        return value
     except ValueError:
-        limit = f" no greater than {maximum}" if maximum is not None else ""
-        raise ConfigurationError(f"{name} must be a positive integer{limit}") from None
+        raise ConfigurationError(message) from None
+    if value <= 0 or (maximum is not None and value > maximum):
+        raise ConfigurationError(message)
+    return value
 
 
 def _bounded_integer(
     env: Mapping[str, str], name: str, default: int, minimum: int, maximum: int
 ) -> int:
+    message = f"{name} must be an integer between {minimum} and {maximum}"
     try:
         value = int(env.get(name, str(default)))
-        if value < minimum or value > maximum:
-            raise ValueError
-        return value
     except ValueError:
-        raise ConfigurationError(
-            f"{name} must be an integer between {minimum} and {maximum}"
-        ) from None
+        raise ConfigurationError(message) from None
+    if value < minimum or value > maximum:
+        raise ConfigurationError(message)
+    return value
 
 
 def parse_embedding_name_terms(value: str) -> tuple[str, ...]:
@@ -164,12 +160,12 @@ def load_settings(
     if database_url:
         try:
             parsed = urlsplit(database_url)
-            valid = parsed.scheme in ("postgres", "postgresql") and parsed.hostname and parsed.path
-            if not valid or not parsed.path.strip("/") or parsed.fragment:
-                raise ValueError
             _ = parsed.port
         except ValueError:
             raise ConfigurationError("DATABASE_URL must be a PostgreSQL connection URL") from None
+        valid = parsed.scheme in ("postgres", "postgresql") and parsed.hostname and parsed.path
+        if not valid or not parsed.path.strip("/") or parsed.fragment:
+            raise ConfigurationError("DATABASE_URL must be a PostgreSQL connection URL")
     known_chains = tuple(chain.id for chain in CHAINS)
     default_chains = tuple(chain for chain in known_chains if chain not in DEFERRED_CHAIN_IDS)
     enabled = tuple(
@@ -239,19 +235,19 @@ def load_vector_store_settings(env: Mapping[str, str]) -> VectorStoreSettings:
     zilliz_uri = _required(env, "ZILLIZ_URI")
     try:
         parsed = urlsplit(zilliz_uri)
-        if (
-            parsed.scheme != "https"
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.query
-            or parsed.fragment
-            or parsed.path not in ("", "/")
-            or any(char.isspace() for char in zilliz_uri)
-        ):
-            raise ValueError
         _ = parsed.port
     except ValueError:
         raise ConfigurationError("ZILLIZ_URI must be an HTTPS cluster endpoint") from None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+        or any(char.isspace() for char in zilliz_uri)
+    ):
+        raise ConfigurationError("ZILLIZ_URI must be an HTTPS cluster endpoint")
     return VectorStoreSettings(
         zilliz_uri.rstrip("/"), _required(env, "ZILLIZ_TOKEN"), _required(env, "ZILLIZ_COLLECTION")
     )
@@ -263,23 +259,22 @@ def load_embedding_base_url(env: Mapping[str, str]) -> str:
     ).strip()
     if value.endswith("/"):
         value = value[:-1]
+    message = "EMBEDDING_BASE_URL must be an HTTPS base URL without credentials, query, or fragment"
     try:
         parsed = urlsplit(value)
-        if (
-            parsed.scheme != "https"
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-            or any(char.isspace() for char in value)
-        ):
-            raise ValueError
         _ = parsed.port
     except ValueError:
-        raise ConfigurationError(
-            "EMBEDDING_BASE_URL must be an HTTPS base URL without credentials, query, or fragment"
-        ) from None
+        raise ConfigurationError(message) from None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or any(char.isspace() for char in value)
+    ):
+        raise ConfigurationError(message)
     return value
 
 
