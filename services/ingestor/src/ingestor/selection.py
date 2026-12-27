@@ -1,16 +1,32 @@
-"""Randomized three-slot sampling over a complete, validated branch inventory."""
-
 import re
 from collections.abc import AsyncIterator, Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
-from random import Random, SystemRandom
+from secrets import SystemRandom
 from time import monotonic
+from typing import Protocol
+
+import httpx
 
 from .chains import DEFERRED_CHAIN_IDS
 from .logging.types import Logger
 from .providers.stream import SourceError
 from .providers.types import BranchIdentity, BranchKind, CatalogCandidate
 from .runs.ownership import OwnershipError
+
+_ATTEMPT_ERRORS = (
+    SourceError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+    ArithmeticError,
+    httpx.HTTPError,
+)
+
+
+class CandidateShuffler(Protocol):
+    def shuffle(self, _items: list[CatalogCandidate], /) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -26,18 +42,27 @@ class SampleResult[T]:
     failed_attempt_count: int
 
 
+def _collect_validated[T](
+    candidate: CatalogCandidate, collect: Callable[[CatalogCandidate], T]
+) -> T:
+    if candidate.metadata_error_code:
+        raise SourceError(candidate.metadata_error_code)
+    catalog = collect(candidate)
+    raw: object = catalog
+    if raw is None or isinstance(raw, (Iterator, AsyncIterator)):
+        raise SourceError("INCOMPLETE_CATALOG")
+    if isinstance(raw, Collection) and not raw:
+        raise SourceError("EMPTY_CATALOG")
+    return catalog
+
+
 def collect_sample[T](
     candidates: Sequence[CatalogCandidate],
     collect: Callable[[CatalogCandidate], T],
     logger: Logger,
     *,
-    rng: Random | None = None,
+    rng: CandidateShuffler | None = None,
 ) -> SampleResult[T]:
-    """collect must fully parse/validate a nonempty catalog before returning it.
-
-    Never pass streaming rows as a completed catalog. Collection exceptions fail
-    the entire attempt, so partial branch data cannot enter successful results.
-    """
     queue = list(candidates)
     identities = [candidate.branch.identity for candidate in queue]
     if len(set(identities)) != len(identities):
@@ -52,8 +77,8 @@ def collect_sample[T](
         logger = logger.child(chain_id=identities[0].chain_id)
     (SystemRandom() if rng is None else rng).shuffle(queue)
     remaining = iter(queue)
-    attempted = []
-    successful = []
+    attempted: list[BranchIdentity] = []
+    successful: list[BranchSample[T]] = []
     failures = 0
     for slot in range(3):
         for replacement in range(3):
@@ -72,23 +97,10 @@ def collect_sample[T](
                 attempt_count=len(attempted),
             )
             try:
-                if candidate.metadata_error_code:
-                    raise SourceError(candidate.metadata_error_code)
-                catalog = collect(candidate)
-                if catalog is None or isinstance(catalog, (Iterator, AsyncIterator)):
-                    raise SourceError("INCOMPLETE_CATALOG")
-                if isinstance(catalog, Collection) and not catalog:
-                    raise SourceError("EMPTY_CATALOG")
-                successful.append(BranchSample(identity, catalog))
-                branch_logger.info(
-                    "branch.attempt.succeeded",
-                    "Branch fully validated",
-                    duration_ms=round((monotonic() - started) * 1000),
-                )
-                break
+                catalog = _collect_validated(candidate, collect)
             except OwnershipError:
                 raise
-            except Exception as error:
+            except _ATTEMPT_ERRORS as error:
                 failures += 1
                 code = str(error) if isinstance(error, SourceError) else "BRANCH_FAILED"
                 if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code):
@@ -100,6 +112,14 @@ def collect_sample[T](
                     error=error,
                     duration_ms=round((monotonic() - started) * 1000),
                 )
+            else:
+                successful.append(BranchSample(identity, catalog))
+                branch_logger.info(
+                    "branch.attempt.succeeded",
+                    "Branch fully validated",
+                    duration_ms=round((monotonic() - started) * 1000),
+                )
+                break
     logger.info(
         "selection.finished",
         "Branch sampling completed",

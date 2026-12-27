@@ -1,5 +1,3 @@
-"""Source-text item storage. Only the cross-branch ItemPrice is calculated."""
-
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -34,6 +32,17 @@ XML_COLUMNS = (
 )
 
 
+def _empty_frozenset() -> frozenset[str]:
+    return frozenset()
+
+
+def _finite_exponent(value: Decimal) -> int | None:
+    if not value.is_finite():
+        return None
+    exponent = value.as_tuple().exponent
+    return exponent if isinstance(exponent, int) else None
+
+
 @dataclass(frozen=True, slots=True)
 class XmlCatalog:
     branch: BranchIdentity
@@ -43,7 +52,7 @@ class XmlCatalog:
     invalid_row_count: int = 0
     duplicate_row_count: int = 0
     missing_package_count: int = 0
-    conflicting_codes: frozenset[str] = field(default_factory=frozenset, repr=False)
+    conflicting_codes: frozenset[str] = field(default_factory=_empty_frozenset, repr=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -89,7 +98,7 @@ def parse_xml_catalog(
 ) -> XmlCatalog:
     if branch.chain_id in DEFERRED_CHAIN_IDS:
         raise SourceError("SOURCE_DEFERRED")
-    headers = {}
+    headers: dict[str, str] = {}
     items = tuple(iter_price_items(xml, headers, max_bytes=max_bytes, preserve_source=True))
     for fields in items:
         for alternate, canonical in (
@@ -113,8 +122,6 @@ def parse_xml_catalog(
         raise SourceError("IDENTITY_MISMATCH")
     if not items:
         raise SourceError("EMPTY_CATALOG")
-    # No row is silently discarded. Missing barcode/duplicate XML fields are
-    # structural errors: fail the document rather than invent an identity/value.
     if any(not row.get("item_code") or "__ambiguous_row__" in row for row in items):
         raise SourceError("INVALID_ITEM_IDENTITY")
     return XmlCatalog(
@@ -132,25 +139,22 @@ def _mean_text(rows: Sequence[dict[str, str]]) -> str | None:
         return rows[0].get("item_price")
     try:
         prices = [Decimal(row.get("item_price", "")) for row in rows]
-        if any(
-            not p.is_finite()
-            or len(p.as_tuple().digits) > 1000
-            or abs(p.as_tuple().exponent) > 1000
-            for p in prices
-        ):
-            return rows[0].get("item_price")
+        exponents: list[int] = []
+        for price in prices:
+            exponent = _finite_exponent(price)
+            if exponent is None or len(price.as_tuple().digits) > 1000 or abs(exponent) > 1000:
+                return rows[0].get("item_price")
+            exponents.append(exponent)
         with localcontext() as context:
             context.prec = max(
                 40,
-                max(p.adjusted() for p in prices)
-                + max(0, max(-p.as_tuple().exponent for p in prices))
-                + 12,
+                max(p.adjusted() for p in prices) + max(0, max(-exp for exp in exponents)) + 12,
             )
+            total = sum(prices, Decimal(0))
             return format(
-                (sum(prices) / len(prices)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP), "f"
+                (total / len(prices)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP), "f"
             )
     except DecimalException:
-        # Preserve the selected XML value when averaging isn't meaningful.
         return rows[0].get("item_price")
 
 
@@ -171,14 +175,14 @@ def aggregate_xml_catalogs(
     ordered.sort(key=lambda c: c.source_updated_at, reverse=True)
     grouped: dict[str, list[tuple[BranchIdentity, dict[str, str]]]] = {}
     for catalog in ordered:
-        seen = set()
+        seen: set[str] = set()
         for fields in catalog.products:
             code = fields["item_code"]
             if code in seen:
-                continue  # One contribution per branch; first XML occurrence wins.
+                continue
             seen.add(code)
             grouped.setdefault(code, []).append((catalog.branch, fields))
-    products = []
+    products: list[XmlProduct] = []
     for code, contributions in sorted(grouped.items()):
         fields = dict(contributions[0][1])
         mean = _mean_text([r for _, r in contributions])

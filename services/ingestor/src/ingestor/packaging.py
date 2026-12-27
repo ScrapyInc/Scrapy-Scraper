@@ -1,5 +1,3 @@
-"""Package dimensions from published quantity/unit fields, never product names."""
-
 from dataclasses import dataclass, field
 from decimal import Decimal, DecimalException
 
@@ -23,6 +21,9 @@ class NormalizedPackage:
     is_weighted: bool
     _source_signature: tuple[Decimal | None, str | None] = field(repr=False)
 
+    def source_signature(self) -> tuple[Decimal | None, str | None]:
+        return self._source_signature
+
 
 def normalize_package(row: ProductObservation) -> NormalizedPackage:
     raw_unit = " ".join((row.source_unit_qty or "").split()).casefold() or None
@@ -34,11 +35,12 @@ def normalize_package(row: ProductObservation) -> NormalizedPackage:
     if quantity is not None and known is not None:
         unit, power = known
         parts = quantity.as_tuple()
-        try:
-            # Exact powers of 1000 without decimal-context rounding of dimensions.
-            normalized = Decimal((parts.sign, parts.digits, parts.exponent + power))
-        except DecimalException:
-            normalized = None
+        normalized: Decimal | None = None
+        if isinstance(parts.exponent, int):
+            try:
+                normalized = Decimal((parts.sign, parts.digits, parts.exponent + power))
+            except DecimalException:
+                normalized = None
         if normalized is not None:
             return NormalizedPackage(
                 normalized, unit, quantity, row.source_unit_qty, row.is_weighted, signature
@@ -53,8 +55,8 @@ def compatible_packages(a: NormalizedPackage, b: NormalizedPackage) -> bool:
         return (a.quantity, a.unit) == (b.quantity, b.unit)
     if a.quantity is not None or b.quantity is not None:
         return False
-    # Unknown units may agree only through a complete published quantity/unit
-    # signature. Empty signatures do not establish that two packages are alike.
-    if any(value is None for value in a._source_signature + b._source_signature):
+    sig_a = a.source_signature()
+    sig_b = b.source_signature()
+    if any(value is None for value in sig_a + sig_b):
         return False
-    return a._source_signature == b._source_signature
+    return sig_a == sig_b
