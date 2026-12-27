@@ -1,5 +1,3 @@
-"""Secure feasibility inspection, not production reconciliation or publication."""
-
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation

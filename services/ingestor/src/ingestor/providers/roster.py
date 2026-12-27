@@ -1,10 +1,8 @@
-"""Strict publisher roster and filename metadata; no product data or raw files."""
-
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from xml.etree.ElementTree import ParseError
+from xml.etree.ElementTree import Element, ParseError
 
 from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
@@ -14,12 +12,12 @@ from .stream import SourceError
 from .types import Branch, BranchIdentity, BranchKind, FileKind, identifier_key
 
 
-def _tag(element):
+def _tag(element: Element) -> str:
     return element.tag.rsplit("}", 1)[-1].lower()
 
 
-def _fields(element):
-    result = {}
+def _fields(element: Element) -> dict[str, str]:
+    result: dict[str, str] = {}
     for child in element:
         if len(child):
             continue
@@ -41,7 +39,7 @@ def parse_roster(
     if len(xml) > max_bytes:
         raise SourceError("SIZE_LIMIT")
     try:
-        root = ElementTree.fromstring(
+        root: Element = ElementTree.fromstring(
             xml, forbid_dtd=True, forbid_entities=True, forbid_external=True
         )
     except (ParseError, DefusedXmlException, ValueError, LookupError):
@@ -49,8 +47,9 @@ def parse_roster(
     if _fields(root).get("chainid") != source_chain_id:
         raise SourceError("IDENTITY_MISMATCH")
     aliases = subchain_aliases or {}
-    branches, seen = [], set()
-    pending = [(root, None, None)]
+    branches: list[Branch] = []
+    seen: set[tuple[str, str]] = set()
+    pending: list[tuple[Element, str | None, str | None]] = [(root, None, None)]
     while pending:
         element, subchain, parent = pending.pop()
         tag = _tag(element)
@@ -74,11 +73,16 @@ def parse_roster(
             if key in seen:
                 raise SourceError("INVALID_ROSTER")
             seen.add(key)
-            kind = {
-                "1": BranchKind.PHYSICAL_GROCERY,
-                "3": BranchKind.PHYSICAL_GROCERY,
-                "2": BranchKind.ONLINE_ONLY,
-            }.get(fields.get("storetype"), BranchKind.UNKNOWN)
+            store_type = fields.get("storetype")
+            kind = (
+                {
+                    "1": BranchKind.PHYSICAL_GROCERY,
+                    "3": BranchKind.PHYSICAL_GROCERY,
+                    "2": BranchKind.ONLINE_ONLY,
+                }.get(store_type, BranchKind.UNKNOWN)
+                if store_type is not None
+                else BranchKind.UNKNOWN
+            )
             branches.append(Branch(BranchIdentity(chain_id, sub, store), kind))
             continue
         pending.extend((child, subchain, tag) for child in reversed(element))
@@ -96,6 +100,23 @@ class Filename:
     published_at: datetime | None
 
 
+def _parse_stamp(stamp: str) -> datetime | None:
+    if not stamp.isascii() or not stamp.isdecimal():
+        return None
+    if len(stamp) == 14:
+        iso_text = f"{stamp[:8]}T{stamp[8:]}"
+    elif len(stamp) == 12:
+        iso_text = f"{stamp[:8]}T{stamp[8:]}00"
+    elif len(stamp) == 8:
+        iso_text = stamp
+    else:
+        return None
+    try:
+        return source_timestamp(datetime.fromisoformat(iso_text))
+    except (ValueError, SourceError):
+        return None
+
+
 def parse_filename(name: str) -> Filename | None:
     match = re.fullmatch(
         r"(PriceFull|StoresFull|Stores)([0-9]{13})-([0-9-]+)\.(?:gz|xml|zip)", name, re.I
@@ -104,7 +125,8 @@ def parse_filename(name: str) -> Filename | None:
         return None
     kind = FileKind.PRICE_FULL if match[1].lower() == "pricefull" else FileKind.STORES
     parts = match[3].split("-")
-    stamp, identity = None, []
+    stamp: str | None = None
+    identity: list[str] = []
     if len(parts) >= 2 and len(parts[-1]) == 6 and len(parts[-2]) in (8, 14):
         stamp = parts[-2] + parts[-1] if len(parts[-2]) == 8 else parts[-2]
         if len(parts[-2]) == 14 and parts[-2][-6:] != parts[-1]:
@@ -122,23 +144,10 @@ def parse_filename(name: str) -> Filename | None:
         and parts[-1].isascii()
         and parts[-1].isdecimal()
     ):
-        # Shufersal's Stores name carries a date with an abbreviated trailing
-        # token instead of an HHMMSS time (...-20261101-020.gz). Only the date
-        # is reliable here; the XML exposes LastUpdateDate/LastUpdateTime when
-        # exact source timing is needed.
         stamp, identity = parts[-2], parts[:-2]
     if not stamp or not 1 <= len(identity) <= 2 or any(not value for value in identity):
         return None
-    try:
-        if len(stamp) == 14:
-            value = datetime.strptime(stamp, "%Y%m%d%H%M%S")
-        elif len(stamp) == 12:
-            value = datetime.strptime(stamp, "%Y%m%d%H%M")
-        else:
-            value = datetime.strptime(stamp, "%Y%m%d")
-        published = source_timestamp(value)
-    except (ValueError, SourceError):
-        published = None
+    published = _parse_stamp(stamp)
     return Filename(
         kind,
         match[2],

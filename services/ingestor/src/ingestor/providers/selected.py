@@ -1,5 +1,3 @@
-"""Build a complete sampling inventory without guessing branch eligibility."""
-
 import re
 from collections.abc import Iterable, Sequence
 
@@ -28,8 +26,6 @@ def select_catalogs(
     eligible = {key for key, branch in roster.items() if branch.kind == BranchKind.PHYSICAL_GROCERY}
     latest: dict[BranchIdentity, PublishedFile] = {}
     unknown_times: set[BranchIdentity] = set()
-    # Consume the entire listing. If pagination fails, propagate it before
-    # returning any roster: partial listings would bias uniform branch sampling.
     for ref in files:
         if ref.identity not in eligible or ref.kind != FileKind.PRICE_FULL:
             continue
@@ -39,12 +35,12 @@ def select_catalogs(
             unknown_times.add(ref.identity)
             continue
         previous = latest.get(ref.identity)
-        if previous is None or (ref.published_at, ref.name) > (
-            previous.published_at,
-            previous.name,
+        if previous is None or (
+            previous.published_at is not None
+            and (ref.published_at, ref.name) > (previous.published_at, previous.name)
         ):
             latest[ref.identity] = ref
-    candidates = []
+    candidates: list[CatalogCandidate] = []
     for identity in sorted(set(latest) | unknown_times):
         if identity in unknown_times:
             candidates.append(CatalogCandidate(roster[identity], None, "MISSING_SOURCE_TIME"))
