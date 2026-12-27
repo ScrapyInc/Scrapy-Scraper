@@ -59,6 +59,10 @@ def _aware(value: datetime | None) -> bool:
     return isinstance(value, datetime) and value.utcoffset() is not None
 
 
+def _opaque(value: object) -> object:
+    return value
+
+
 def _prepare(
     collection: ChainCollection,
 ) -> tuple[list[_PreparedRow], dict[str, dict[str, str]], Jsonb]:
@@ -108,6 +112,10 @@ def _prepare(
             or type(product.sample_count) is not int
             or not 1 <= product.sample_count <= len(successful)
             or product.selected_branch not in successful
+            or any(
+                not isinstance(_opaque(key), str) or not isinstance(_opaque(val), str)
+                for key, val in product.fields.items()
+            )
             or product.fields.get("item_code") != product.item_code
             or not product.item_code
         ):

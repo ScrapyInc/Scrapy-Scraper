@@ -49,9 +49,10 @@ def _safe(value: object, depth: int = 0) -> object:
     if isinstance(value, BaseException):
         sqlstate = getattr(value, "sqlstate", None)
         if isinstance(sqlstate, str) and sqlstate:
+            message = "[REDACTED]" if sqlstate.startswith("P0") else _text(str(value))
             return {
                 "type": type(value).__name__,
-                "message": _text(str(value)),
+                "message": message,
                 "sqlstate": sqlstate,
             }
         return {"type": type(value).__name__, "message": "[REDACTED]"}
