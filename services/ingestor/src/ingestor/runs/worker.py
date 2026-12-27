@@ -205,7 +205,7 @@ def _opaque(value: object) -> object:
 
 
 def run_worker(
-    run_id: UUID,
+    run_id: object,
     *,
     execution_id: str = "",
     settings: Settings | None = None,
@@ -218,7 +218,7 @@ def run_worker(
     after_publication: Callable[[], int] | None = None,
 ) -> int:
     if (
-        not isinstance(_opaque(run_id), UUID)
+        not isinstance(run_id, UUID)
         or not isinstance(_opaque(execution_id), str)
         or not re.fullmatch(r"[0-9]{1,30}(?::[0-9]{1,10})?", execution_id)
     ):
