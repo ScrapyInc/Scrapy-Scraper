@@ -1,11 +1,10 @@
-"""Logger facade and factory; application code depends on the Logger protocol."""
-
 import math
 import re
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import islice
 from threading import Thread
+from typing import TypeGuard
 
 from .transports import ConsoleTransport
 from .types import Logger, LogLevel, Transport
@@ -23,6 +22,19 @@ _CREDENTIAL = re.compile(
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)|\bbearer\s+\S+",
     re.IGNORECASE,
 )
+_TRANSPORT_ERRORS = (OSError, RuntimeError, ValueError, TypeError)
+
+
+def _empty_context() -> dict[str, object]:
+    return {}
+
+
+def _is_plain_dict(value: object) -> TypeGuard[dict[object, object]]:
+    return type(value) is dict
+
+
+def _is_plain_sequence(value: object) -> TypeGuard[tuple[object, ...] | list[object]]:
+    return type(value) in (tuple, list)
 
 
 def _text(value: str) -> str:
@@ -35,27 +47,27 @@ def _safe(value: object, depth: int = 0) -> object:
     if depth >= 4:
         return "[TRUNCATED]"
     if isinstance(value, BaseException):
-        details: dict[str, object] = {
-            "type": type(value).__name__,
-            "message": _text(str(value)),
-        }
         sqlstate = getattr(value, "sqlstate", None)
         if isinstance(sqlstate, str) and sqlstate:
-            details["sqlstate"] = sqlstate
-        return details
+            return {
+                "type": type(value).__name__,
+                "message": _text(str(value)),
+                "sqlstate": sqlstate,
+            }
+        return {"type": type(value).__name__, "message": "[REDACTED]"}
     if isinstance(value, str):
         return _text(value)
     if value is None or type(value) in (bool, int):
         return value
     if type(value) is float:
         return value if math.isfinite(value) else "[NONFINITE]"
-    if type(value) is dict:
+    if _is_plain_dict(value):
         return {
             _text(key): "[REDACTED]" if _SENSITIVE.search(key) else _safe(item, depth + 1)
             for key, item in islice(value.items(), 16)
             if isinstance(key, str)
         }
-    if type(value) in (tuple, list):
+    if _is_plain_sequence(value):
         return [_safe(item, depth + 1) for item in value[:16]]
     return "[UNSUPPORTED]"
 
@@ -73,7 +85,7 @@ class _Logger:
     _level: int
     _environment: str
     _version: str
-    _context: dict[str, object] = field(default_factory=dict)
+    _context: dict[str, object] = field(default_factory=_empty_context)
 
     def child(self, **context: object) -> Logger:
         return replace(self, _context=_fields({**self._context, **context}))
@@ -81,7 +93,7 @@ class _Logger:
     def _emit(self, level: LogLevel, event: str, message: str, fields: dict[str, object]) -> None:
         if _LEVELS[level] < self._level:
             return
-        record = {
+        record: dict[str, object] = {
             "timestamp": datetime.now(UTC).isoformat(),
             "level": level,
             "event": _text(event),
@@ -93,9 +105,8 @@ class _Logger:
         }
         try:
             self._transport.write(record)
-        except Exception:
-            # A broken sink cannot change database publication/ownership outcomes.
-            pass
+        except _TRANSPORT_ERRORS:
+            return
 
     def debug(self, event: str, message: str, **fields: object) -> None:
         self._emit("debug", event, message, fields)
@@ -116,8 +127,8 @@ class _Logger:
         def deliver() -> None:
             try:
                 self._transport.flush()
-            except Exception:
-                pass
+            except _TRANSPORT_ERRORS:
+                return
 
         thread = Thread(target=deliver, daemon=True, name="ingestor-log-flush")
         thread.start()
@@ -131,7 +142,6 @@ def create_logger(
     version: str = "unknown",
     transport: Transport | None = None,
 ) -> Logger:
-    """Select delivery once at startup; no environment files or SDKs are loaded."""
     if level not in _LEVELS:
         raise ValueError("Invalid log level")
     return _Logger(

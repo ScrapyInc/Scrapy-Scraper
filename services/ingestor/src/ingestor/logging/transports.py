@@ -1,5 +1,3 @@
-"""Console delivery. Future provider SDKs belong behind the Transport contract."""
-
 import json
 import sys
 from collections.abc import Mapping
